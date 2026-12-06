@@ -1,19 +1,22 @@
 /**
- * Solunar v0.2.0 — pixel-art fishing watchface (art overhaul).
+ * Solunar v0.2.1 — "Drifting Cove" pixel-art fishing & tide watchface.
  *
- * Data layer and five-factor scene logic are identical to v0.1.0:
+ * Data layer and five-factor scene logic are identical to v0.1.0 / v0.2.0:
  *   - day phase (night/dawn/day/dusk) from real sunrise/sunset
  *   - moon shape from real moon phase (computed on-watch, no location needed)
- *   - weather from Open-Meteo (clear/cloudy/rain/snow) -> clouds & rain
- *   - water level rises/falls around lunar transit times
- *   - fish + fisherman react to Major/Minor/calm solunar periods
+ *   - weather from Open-Meteo (clear/cloudy/rain/snow) -> clouds, rain/snow & lighthouse
+ *   - water level rises/falls around lunar transit times -> boat & pier tide-gauge
+ *   - fish + angler react to Major/Minor/Calm solunar periods
  *
- * v0.2.0 restyles everything in a warm 8-bit game look (style reference:
- * outlined chunky pixel time, shaded + outlined sprites, iconized bottom
- * bar). All artwork is programmatic and original.
- *
- * Detail page (wrist tap): today's Major x2 / Minor x2 windows,
- * moonrise/moonset/transits, moon phase, score, pressure.
+ * v0.2.1 completely reinvents the visual presentation as a warm cozy pixel-game
+ * split-level boat & underwater aquarium diorama:
+ *   - Top-center beveled 5x7 arcade pixel clock + compact date badge
+ *   - Atmospheric dithered sky + distant coastal headland & working lighthouse
+ *   - Wooden pier tide-post with H/M/L hash marks for real lunar water level
+ *   - Rocking wooden fishing skiff with glowing bow lantern & straw-hat angler
+ *   - Full-width underwater cross-section with light shafts, kelp, sandy seabed
+ *     and detailed 22x12 / 26x15 pixel fish
+ *   - Unified RPG dark-slate & warm-gold framed footer dock (unclipped on round)
  */
 
 #include <pebble.h>
@@ -60,39 +63,39 @@ static int s_frame = 0;
 /* ---------------------------------------------------------- layout consts */
 
 static int W, H;          // screen
-static int SCENE_H;       // scene area height (>=75% of H)
-static int STRIP_Y;       // status strip top
-static int INFO_Y;        // bottom info bar top
-static int BAND_Y;        // solunar band top (bottom edge)
-static int WL_HIGH, WL_LOW;  // waterline range (min = high water)
-static int SHORE_W;       // grass ledge width
-static int TM_X, TM_Y;    // big pixel time position
+static int SCENE_H;       // diorama canvas height (>=80% on rect)
+static int DOCK_Y;        // unified RPG footer plaque top
+static int WL_HIGH, WL_LOW; // waterline range (smaller y = higher tide)
 
 static void compute_layout(GRect bounds) {
   W = bounds.size.w;
   H = bounds.size.h;
-  STRIP_Y = H - 16 - 18 - 8 - 6; // strip 16 + info bar 18 + band 8 + gaps
-  SCENE_H = STRIP_Y;
-  INFO_Y = STRIP_Y + 16 + 2;
-  BAND_Y = H - 8;
-  WL_HIGH = SCENE_H - 80;
-  WL_LOW = SCENE_H - 54;
-  SHORE_W = W * 35 / 100;
 #if defined(PBL_RECT)
-  TM_X = 8;  TM_Y = 14;
+  // emery 200x228: 188px full diorama (82.5%) + 40px RPG footer plaque
+  DOCK_Y  = H - 40;       // 188
+  SCENE_H = DOCK_Y;       // 188
+  WL_HIGH = 104;          // high tide: 84px underwater depth
+  WL_LOW  = 124;          // low tide:  64px underwater depth
 #else
-  TM_X = W / 2 - 42; TM_Y = 12;   // round: center-top stays on-canvas
+  // gabbro 260x260: circular porthole diorama + inset lower-chord RPG plaque
+  DOCK_Y  = 198;          // footer occupies 198..260 (all text inside 202..242)
+  SCENE_H = DOCK_Y;       // 198
+  WL_HIGH = 114;          // high tide: 84px underwater depth
+  WL_LOW  = 134;          // low tide:  64px underwater depth
 #endif
 }
 
 /* ------------------------------------------------------------- helpers */
 
 static GColor rgb(int r, int g, int b) {
-  return (GColor){ .argb = (uint8_t)(0xC0 |
-      ((r / 85) << 4) | ((g / 85) << 2) | (b / 85)) };
+  int rq = (r + 42) / 85; if (rq < 0) rq = 0; if (rq > 3) rq = 3;
+  int gq = (g + 42) / 85; if (gq < 0) gq = 0; if (gq > 3) gq = 3;
+  int bq = (b + 42) / 85; if (bq < 0) bq = 0; if (bq > 3) bq = 3;
+  return (GColor){ .argb = (uint8_t)(0xC0 | (rq << 4) | (gq << 2) | bq) };
 }
 
 static void px_rect(GContext *ctx, int x, int y, int w, int h, GColor c) {
+  if (w <= 0 || h <= 0) return;
   graphics_context_set_fill_color(ctx, c);
   graphics_fill_rect(ctx, GRect(x, y, w, h), 0, GCornerNone);
 }
@@ -110,7 +113,6 @@ static void fmt_time(int min, char *buf, size_t n) {
 
 /* -------------------------------------------------------- 3x5 pixel font */
 
-// Chunky 3x5 glyphs; bit layout per row: 0b100 = left col, 0b001 = right col.
 static const uint8_t G_0[5] = {7,5,5,5,7};
 static const uint8_t G_1[5] = {2,6,2,2,7};
 static const uint8_t G_2[5] = {7,1,7,4,7};
@@ -189,46 +191,113 @@ static void draw_glyph(GContext *ctx, int x, int y, const uint8_t *g,
   }
 }
 
-// Advance per char: (3 glyph cols + 1 gap col) * scale.
 static int px_advance(int scale) { return 4 * scale; }
 
 static int px_string_width(const char *s, int scale) {
   int n = 0;
   for (const char *p = s; *p; p++) n++;
-  return n * px_advance(scale) - scale;
+  return (n > 0) ? (n * px_advance(scale) - scale) : 0;
 }
 
-/**
- * Draw a pixel string with the reference look: drop shadow, thick outline,
- * then the fill. Outline is one scaled-pixel thick in all 8 directions.
- */
 static void draw_px_string(GContext *ctx, int x, int y, const char *s,
-                           int scale, GColor fill, GColor ink) {
+                           int scale, GColor fill, GColor ink_c) {
   int cx = x;
   for (const char *p = s; *p; p++, cx += px_advance(scale)) {
     const uint8_t *g = glyph_for(*p);
-    // shadow (down-right)
-    draw_glyph(ctx, cx + scale, y + scale, g, scale, ink);
-    // outline (8 directions)
-    draw_glyph(ctx, cx - scale, y, g, scale, ink);
-    draw_glyph(ctx, cx + scale, y, g, scale, ink);
-    draw_glyph(ctx, cx, y - scale, g, scale, ink);
-    draw_glyph(ctx, cx, y + scale, g, scale, ink);
-    draw_glyph(ctx, cx - scale, y - scale, g, scale, ink);
-    draw_glyph(ctx, cx + scale, y - scale, g, scale, ink);
-    draw_glyph(ctx, cx - scale, y + scale, g, scale, ink);
-    draw_glyph(ctx, cx + scale, y + scale, g, scale, ink);
-    // fill
+    draw_glyph(ctx, cx - scale, y, g, scale, ink_c);
+    draw_glyph(ctx, cx + scale, y, g, scale, ink_c);
+    draw_glyph(ctx, cx, y - scale, g, scale, ink_c);
+    draw_glyph(ctx, cx, y + scale, g, scale, ink_c);
+    draw_glyph(ctx, cx - scale, y - scale, g, scale, ink_c);
+    draw_glyph(ctx, cx + scale, y - scale, g, scale, ink_c);
+    draw_glyph(ctx, cx - scale, y + scale, g, scale, ink_c);
+    draw_glyph(ctx, cx + scale, y + scale, g, scale, ink_c);
     draw_glyph(ctx, cx, y, g, scale, fill);
   }
 }
 
-// Plain (no outline) tiny pixel text, for bottom bars and detail rows.
 static void draw_px_plain(GContext *ctx, int x, int y, const char *s,
                           int scale, GColor fill) {
   int cx = x;
   for (const char *p = s; *p; p++, cx += px_advance(scale))
     draw_glyph(ctx, cx, y, glyph_for(*p), scale, fill);
+}
+
+/* ------------------------------------------- custom 5x7 arcade clock font */
+
+// Rounded chunky 5x7 pixel numerals (bit 4 = left col, bit 0 = right col).
+static const uint8_t BIG_DIG[11][7] = {
+  {0x0E, 0x1F, 0x1B, 0x1B, 0x1B, 0x1F, 0x0E}, // 0
+  {0x06, 0x0E, 0x1E, 0x06, 0x06, 0x06, 0x1F}, // 1
+  {0x0E, 0x1F, 0x03, 0x0E, 0x1C, 0x18, 0x1F}, // 2
+  {0x0E, 0x1F, 0x03, 0x0E, 0x03, 0x1F, 0x0E}, // 3
+  {0x1B, 0x1B, 0x1B, 0x1F, 0x03, 0x03, 0x03}, // 4
+  {0x1F, 0x18, 0x1E, 0x03, 0x03, 0x1F, 0x0E}, // 5
+  {0x0E, 0x1C, 0x18, 0x1E, 0x1B, 0x1F, 0x0E}, // 6
+  {0x1F, 0x1F, 0x03, 0x06, 0x0C, 0x0C, 0x0C}, // 7
+  {0x0E, 0x1F, 0x1B, 0x0E, 0x1B, 0x1F, 0x0E}, // 8
+  {0x0E, 0x1F, 0x1B, 0x0F, 0x03, 0x07, 0x0E}, // 9
+  {0x00, 0x06, 0x06, 0x00, 0x06, 0x06, 0x00}  // : (colon, narrower advance)
+};
+
+static int big_char_w(char c, int sc) {
+  return (c == ':') ? (3 * sc) : (5 * sc);
+}
+
+static int big_string_width(const char *s, int sc) {
+  int w = 0;
+  for (const char *p = s; *p; p++) {
+    w += big_char_w(*p, sc);
+    if (*(p + 1)) w += sc + 1;
+  }
+  return w;
+}
+
+static void draw_big_glyph_mask(GContext *ctx, int x, int y, int idx, int sc, GColor c) {
+  int cols = (idx == 10) ? 3 : 5;
+  int shift_base = (idx == 10) ? 3 : 4;
+  graphics_context_set_fill_color(ctx, c);
+  for (int r = 0; r < 7; r++) {
+    uint8_t bits = BIG_DIG[idx][r];
+    for (int col = 0; col < cols; col++) {
+      if (bits & (1 << (shift_base - col))) {
+        graphics_fill_rect(ctx, GRect(x + col * sc, y + r * sc, sc, sc), 0, GCornerNone);
+      }
+    }
+  }
+}
+
+// Arcade beveled pixel clock: deep 3D drop shadow -> crisp black outline ->
+// soft warm body -> bright white top bevel highlight.
+static void draw_arcade_clock(GContext *ctx, int x, int y, const char *s, int sc,
+                              GColor top_hi, GColor body, GColor shade, GColor outl) {
+  int cx = x;
+  for (const char *p = s; *p; p++) {
+    int idx = (*p == ':') ? 10 : (*p >= '0' && *p <= '9') ? (*p - '0') : -1;
+    if (idx >= 0) {
+      // Drop shadow (+2px down-right)
+      draw_big_glyph_mask(ctx, cx + 2, y + 3, idx, sc, outl);
+      // 8-way thick crisp outline
+      static const int ox[8] = {-2, 0, 2, -2, 2, -2, 0, 2};
+      static const int oy[8] = {-2,-2,-2,  0, 0,  2, 2, 2};
+      for (int k = 0; k < 8; k++) {
+        draw_big_glyph_mask(ctx, cx + ox[k], y + oy[k], idx, sc, outl);
+      }
+      // Subtle lower bevel shade + crisp main body + bright top highlight
+      int cols = (idx == 10) ? 3 : 5;
+      int shift_base = (idx == 10) ? 3 : 4;
+      for (int r = 0; r < 7; r++) {
+        uint8_t bits = BIG_DIG[idx][r];
+        for (int col = 0; col < cols; col++) {
+          if (bits & (1 << (shift_base - col))) {
+            GColor fc = (r <= 1) ? top_hi : (r >= 5) ? shade : body;
+            px_rect(ctx, cx + col * sc, y + r * sc, sc, sc, fc);
+          }
+        }
+      }
+    }
+    cx += big_char_w(*p, sc) + sc + 1;
+  }
 }
 
 /* -------------------------------------------------- moon age (watch side) */
@@ -321,36 +390,45 @@ static DayPhase day_phase(void) {
 
 /* ------------------------------------------------------------- palette */
 
-// Warm-saturated ink & cream used across HUD, bars and detail page.
-static GColor ink(void)  { return rgb(45, 35, 55); }
-static GColor cream(void){ return rgb(255, 245, 220); }
+static GColor ink(void)   { return GColorBlack; }
+static GColor cream(void) { return GColorPastelYellow; }
 
-/* ------------------------------------------------------------ scene pieces */
+/* --------------------------------------------------------- pixel art actors */
 
-static void draw_star_shape(GContext *ctx, int cx, int cy, int r,
-                            GColor fill, GColor outl) {
-  GPoint pts[10];
-  for (int i = 0; i < 10; i++) {
-    double ang = -M_PI / 2 + i * M_PI / 5;
-    double rr = (i % 2 == 0) ? r : r * 0.45;
-    pts[i] = GPoint(cx + (int)(rr * cos(ang)), cy + (int)(rr * sin(ang)));
+static void draw_pixel_star(GContext *ctx, int cx, int cy, GColor fill, GColor hi) {
+  static const char *const S7[7] = {
+    "...F...",
+    "..FHF..",
+    "FFHHHFF",
+    ".FHHHF.",
+    "..FHF..",
+    ".FF.FF.",
+    ".F...F."
+  };
+  int x0 = cx - 3, y0 = cy - 3;
+  for (int r = 0; r < 7; r++) {
+    for (int c = 0; c < 7; c++) {
+      char ch = S7[r][c];
+      if (ch == 'F') px_rect(ctx, x0 + c, y0 + r, 1, 1, fill);
+      else if (ch == 'H') px_rect(ctx, x0 + c, y0 + r, 1, 1, hi);
+    }
   }
-  GPath p = { .num_points = 10, .points = pts };
-  graphics_context_set_antialiased(ctx, false);
-  graphics_context_set_fill_color(ctx, fill);
-  gpath_draw_filled(ctx, &p);
-  graphics_context_set_stroke_color(ctx, outl);
-  gpath_draw_outline(ctx, &p);
 }
 
-static void draw_moon(GContext *ctx, int cx, int cy, int r, double age) {
+static void draw_moon(GContext *ctx, int cx, int cy, int r, double age, bool halo) {
   double phase = 2.0 * M_PI * age / SYNODIC_D;
   double cp = cos(phase);
   bool waxing = age < SYNODIC_D / 2;
-  // Halo ring, dark disc, outline, then lit rows (2px quantized).
-  graphics_context_set_stroke_color(ctx, rgb(180, 170, 190));
-  graphics_draw_circle(ctx, GPoint(cx, cy), r + 3);
-  graphics_context_set_fill_color(ctx, rgb(70, 55, 90));
+  if (halo) {
+    // Soft dotted pixel moon halo
+    for (int a = 0; a < 16; a++) {
+      double ang = a * M_PI / 8.0;
+      int hx = cx + (int)((r + 4) * cos(ang));
+      int hy = cy + (int)((r + 4) * sin(ang));
+      px_rect(ctx, hx, hy, 1, 1, GColorPastelYellow);
+    }
+  }
+  graphics_context_set_fill_color(ctx, GColorOxfordBlue);
   graphics_fill_circle(ctx, GPoint(cx, cy), r);
   graphics_context_set_stroke_color(ctx, ink());
   graphics_draw_circle(ctx, GPoint(cx, cy), r);
@@ -361,114 +439,399 @@ static void draw_moon(GContext *ctx, int cx, int cy, int r, double age) {
     if (waxing) { xs = (int)(w * cp); xe = w; }
     else        { xs = -w; xe = (int)(-w * cp); }
     xs &= ~1; xe |= 1;
-    px_rect(ctx, cx + xs, cy + yy, xe - xs + 1, 2, rgb(255, 235, 170));
+    px_rect(ctx, cx + xs, cy + yy, xe - xs + 1, 2, GColorPastelYellow);
   }
 }
 
-static void draw_sun(GContext *ctx, int cx, int cy, int r, GColor c) {
-  // Halo ring + warm core + chunky rays with ink outline dots.
-  graphics_context_set_stroke_color(ctx, rgb(255, 240, 160));
-  graphics_draw_circle(ctx, GPoint(cx, cy), r + 3);
-  graphics_context_set_fill_color(ctx, c);
+static void draw_sun(GContext *ctx, int cx, int cy, int r, GColor core, GColor rim) {
+  // Subtle rotating pixel rays
+  for (int i = 0; i < 8; i++) {
+    double ang = i * M_PI / 4.0 + ((s_frame % 2) ? (M_PI / 8.0) : 0.0);
+    int rx = cx + (int)((r + 4) * cos(ang));
+    int ry = cy + (int)((r + 4) * sin(ang));
+    px_rect(ctx, rx - 1, ry - 1, 2, 2, GColorPastelYellow);
+  }
+  graphics_context_set_fill_color(ctx, core);
   graphics_fill_circle(ctx, GPoint(cx, cy), r);
-  graphics_context_set_stroke_color(ctx, rgb(200, 120, 40));
+  graphics_context_set_fill_color(ctx, GColorPastelYellow);
+  graphics_fill_circle(ctx, GPoint(cx - 2, cy - 2), r / 2);
+  graphics_context_set_stroke_color(ctx, rim);
   graphics_draw_circle(ctx, GPoint(cx, cy), r);
-  px_rect(ctx, cx - 1, cy - r - 5, 2, 3, c);
-  px_rect(ctx, cx - 1, cy + r + 2, 2, 3, c);
-  px_rect(ctx, cx - r - 5, cy - 1, 3, 2, c);
-  px_rect(ctx, cx + r + 2, cy - 1, 3, 2, c);
 }
 
-static void draw_cloud(GContext *ctx, int x, int y, GColor c, GColor shade) {
-  // Puffy lobes with a bottom shadow band (two-tone, ink outline).
-  graphics_context_set_fill_color(ctx, ink());
-  graphics_fill_rect(ctx, GRect(x - 2, y + 10, 30, 3), 0, GCornerNone);
-  px_rect(ctx, x + 4,  y,      10, 6, c);
-  px_rect(ctx, x + 16, y + 2,  8,  6, c);
-  px_rect(ctx, x,      y + 4, 26, 8, c);
-  px_rect(ctx, x + 2,  y + 10, 22, 3, shade);
+static void draw_cloud(GContext *ctx, int x, int y, GColor hi, GColor mid, GColor sh) {
+  // Volumetric 3-tone fluffy pixel cloud with dark outline
+  px_rect(ctx, x + 5,  y - 1, 10, 1, ink());
+  px_rect(ctx, x + 15, y + 1, 9,  1, ink());
+  px_rect(ctx, x + 1,  y + 2, 5,  1, ink());
+  px_rect(ctx, x - 1,  y + 4, 29, 8, ink());
+  px_rect(ctx, x + 5,  y,     10, 5, hi);
+  px_rect(ctx, x + 15, y + 2, 8,  5, hi);
+  px_rect(ctx, x + 1,  y + 3, 25, 5, mid);
+  px_rect(ctx, x,      y + 5, 27, 4, mid);
+  px_rect(ctx, x + 1,  y + 8, 25, 3, sh);
 }
 
-static void draw_fish(GContext *ctx, int x, int y, int dir,
-                      GColor body, GColor belly, int frame) {
-  // Two-tone fish with dorsal fin, tail (2-frame swing) and eye.
-  int tail_dy = (frame % 2 == 0) ? 0 : 1;
+// Distant rocky peninsula + working coastal pixel lighthouse on the right horizon.
+// Lantern lights up warm golden amber and casts a sweeping beam at Night / Dusk / Rain!
+static void draw_coast_and_lighthouse(GContext *ctx, int wl_y, DayPhase ph, int weather) {
+  bool lit = (ph == PH_NIGHT || ph == PH_DUSK || weather >= 2);
+  GColor mtn_far, mtn_near, rock_c, tower_hi, tower_stripe;
+  if (ph == PH_NIGHT) {
+    mtn_far = GColorOxfordBlue; mtn_near = GColorMidnightGreen;
+    rock_c = GColorBlack; tower_hi = GColorLightGray; tower_stripe = GColorDarkCandyAppleRed;
+  } else if (weather >= 2) {
+    mtn_far = GColorDarkGray; mtn_near = GColorMidnightGreen;
+    rock_c = GColorOxfordBlue; tower_hi = GColorLightGray; tower_stripe = GColorDarkCandyAppleRed;
+  } else if (ph == PH_DAWN || ph == PH_DUSK) {
+    mtn_far = GColorPurple; mtn_near = GColorBulgarianRose;
+    rock_c = GColorOxfordBlue; tower_hi = GColorPastelYellow; tower_stripe = GColorSunsetOrange;
+  } else {
+    mtn_far = GColorCadetBlue; mtn_near = GColorMayGreen;
+    rock_c = GColorDarkGreen; tower_hi = GColorWhite; tower_stripe = GColorRed;
+  }
+
+  // Rolling distant island chain across the full horizon right above wl_y
+  for (int x = 0; x < W; x += 2) {
+    int h1 = 9 + (int)(6.0 * sin(x * 0.032 + 0.5)) + (int)(3.0 * cos(x * 0.09));
+    int h2 = 5 + (int)(3.0 * sin(x * 0.065 + 1.8));
+    if (h1 < 4) h1 = 4;
+    if (h2 < 2) h2 = 2;
+    px_rect(ctx, x, wl_y - h1, 2, h1, mtn_far);
+    px_rect(ctx, x, wl_y - h2, 2, h2, mtn_near);
+  }
+
+  // Right-side coastal headland outcrop holding the lighthouse
+#if defined(PBL_RECT)
+  int lh_x = W - 24;
+#else
+  int lh_x = W - 44;
+#endif
+  px_rect(ctx, lh_x - 14, wl_y - 7, 36, 7, rock_c);
+  px_rect(ctx, lh_x - 10, wl_y - 10, 26, 4, mtn_near);
+  px_rect(ctx, lh_x - 14, wl_y - 1, 36, 1, ink());
+
+  int base_y = wl_y - 10;
+  // Sweeping golden lighthouse cone radiating continuously from lantern window
+  if (lit) {
+    int lan_y = base_y - 17;
+    int max_d = (s_frame % 4 < 2) ? 54 : 44;
+    for (int d = 4; d < max_d; d++) {
+      int bx = lh_x - d;
+      if (bx < 0) break;
+      int half_h = 1 + d / 7;
+      for (int dy = -half_h; dy <= half_h; dy++) {
+        // Dense near the lantern, softly tapering dither farther out
+        bool draw_px = (d < 16) ? (((bx + dy) & 1) == 0)
+                     : (d < 34) ? (((bx + dy * 2) & 3) == 0)
+                     :            ((((bx & 3) == 0) && ((dy & 1) == 0)) ||
+                                   (((bx & 3) == 2) && ((dy & 1) == 1)));
+        if (draw_px) {
+          GColor bc = (d < 20 && abs(dy) <= half_h / 2) ? GColorYellow : GColorPastelYellow;
+          px_rect(ctx, bx, lan_y + dy, 1, 1, bc);
+        }
+      }
+    }
+  }
+
+  // Red-and-white striped pixel lighthouse tower (8x16) + lantern gallery + cupola
+  px_rect(ctx, lh_x - 5, base_y - 14, 10, 14, ink());
+  px_rect(ctx, lh_x - 4, base_y - 13, 8,  3,  tower_stripe);
+  px_rect(ctx, lh_x - 4, base_y - 10, 8,  3,  tower_hi);
+  px_rect(ctx, lh_x - 4, base_y - 7,  8,  3,  tower_stripe);
+  px_rect(ctx, lh_x - 4, base_y - 4,  8,  4,  tower_hi);
+  // Gallery balcony
+  px_rect(ctx, lh_x - 6, base_y - 15, 12, 2, ink());
+  // Lantern room
+  px_rect(ctx, lh_x - 4, base_y - 20, 8, 5, ink());
+  px_rect(ctx, lh_x - 3, base_y - 19, 6, 4, lit ? GColorYellow : GColorCeleste);
+  if (lit) {
+    px_rect(ctx, lh_x - 1, base_y - 18, 2, 2, GColorWhite);
+  }
+  // Red roof cupola
+  px_rect(ctx, lh_x - 4, base_y - 22, 8, 2, tower_stripe);
+  px_rect(ctx, lh_x - 2, base_y - 24, 4, 2, tower_stripe);
+  px_rect(ctx, lh_x - 1, base_y - 25, 2, 1, ink());
+}
+
+// Left weathered wooden pier piling with painted white H/M/L tide marks
+// so lunar-transit water level changes read immediately as physical tide!
+static void draw_tide_pier_post(GContext *ctx, int px, int wl_y, DayPhase ph) {
+  int top_y = WL_HIGH - 22;
+  GColor wood_hi = (ph == PH_NIGHT) ? GColorWindsorTan : GColorRajah;
+  GColor wood_m  = (ph == PH_NIGHT) ? GColorBulgarianRose : GColorWindsorTan;
+  GColor wood_dk = (ph == PH_NIGHT) ? GColorBlack : GColorBulgarianRose;
+  GColor moss    = (ph == PH_NIGHT) ? GColorMidnightGreen : GColorDarkGreen;
+
+  // Main vertical timber post rising from seabed to top_y
+  px_rect(ctx, px - 1, top_y - 1, 14, SCENE_H - top_y + 1, ink());
+  px_rect(ctx, px,     top_y,     3,  SCENE_H - top_y,     wood_hi);
+  px_rect(ctx, px + 3, top_y,     6,  SCENE_H - top_y,     wood_m);
+  px_rect(ctx, px + 9, top_y,     3,  SCENE_H - top_y,     wood_dk);
+
+  // Dark wet timber + green algae moss below current waterline
+  px_rect(ctx, px, wl_y + 1, 12, SCENE_H - wl_y - 1, wood_dk);
+  for (int y = wl_y + 2; y < SCENE_H - 10; y += 5) {
+    px_rect(ctx, px + ((y & 2) ? 1 : 6), y, 4, 2, moss);
+  }
+
+  // Painted wooden cap + mooring rope coil near top
+  px_rect(ctx, px - 2, top_y - 2, 16, 4, ink());
+  px_rect(ctx, px - 1, top_y - 1, 14, 2, wood_hi);
+  px_rect(ctx, px,     top_y + 4, 12, 2, GColorPastelYellow);
+  px_rect(ctx, px,     top_y + 7, 12, 2, GColorChromeYellow);
+
+  // Crisp white physical tide-gauge marks at WL_HIGH, mid-tide, and WL_LOW
+  int mid_wl = (WL_HIGH + WL_LOW) / 2;
+  int marks[3] = { WL_HIGH, mid_wl, WL_LOW };
+  for (int i = 0; i < 3; i++) {
+    int my = marks[i];
+    GColor mc = (my >= wl_y) ? GColorCadetBlue : GColorWhite;
+    px_rect(ctx, px + 6, my, 6, 2, mc);
+    px_rect(ctx, px + 2, my, 2, 1, mc);
+  }
+  // Extra minor tick marks every 5px
+  for (int my = WL_HIGH + 5; my < WL_LOW; my += 5) {
+    if (my == mid_wl) continue;
+    px_rect(ctx, px + 9, my, 3, 1, (my >= wl_y) ? GColorCadetBlue : GColorPastelYellow);
+  }
+  // White water foam ring lapping around the piling at wl_y
+  px_rect(ctx, px - 2, wl_y, 16, 2, GColorWhite);
+}
+
+// Detailed 22x12 swimming pixel fish & 26x15 heroic arched leaping trophy fish!
+static void draw_fish_swim(GContext *ctx, int cx, int cy, int dir,
+                           GColor dk, GColor main_c, GColor belly, GColor fin_c,
+                           int frame) {
+  static const char *const S[12] = {
+    ".........OOOOO........",
+    "........ODFFFOO.......",
+    ".OO...OODDDDDDOO......",
+    "ODFO.ODDDDDMMMMDO.....",
+    "ODFFOODDDMMMMMMWEO....",
+    ".ODFODDDMMMMMMMWEO....",
+    ".ODFODMMMMMDMMMMMOO...",
+    "ODFFOOMMMMDDBBBBBMO...",
+    "ODFO.OOMMBBBBBBBBO....",
+    ".OO...OOBBBBBBBBO.....",
+    "........OOOOOOOO......",
+    "..........OFFO........"
+  };
+  int x0 = cx - 11, y0 = cy - 6;
+  int tail_dy = (frame % 2 != 0) ? 1 : 0;
   GColor outl = ink();
-  if (dir > 0) {
-    // tail
-    px_rect(ctx, x - 4, y + 2 + tail_dy, 3, 3, outl);
-    px_rect(ctx, x - 3, y + 3 + tail_dy, 2, 1, body);
-    // dorsal fin
-    px_rect(ctx, x + 2, y - 1, 4, 2, outl);
-    // body top shade / main / belly
-    px_rect(ctx, x, y + 1, 10, 2, outl);
-    px_rect(ctx, x, y + 3, 10, 3, body);
-    px_rect(ctx, x + 1, y + 6, 8, 1, belly);
-    // eye
-    px_rect(ctx, x + 7, y + 3, 1, 1, outl);
-  } else {
-    px_rect(ctx, x + 1, y + 2 + tail_dy, 3, 3, outl);
-    px_rect(ctx, x + 1, y + 3 + tail_dy, 2, 1, body);
-    px_rect(ctx, x - 6, y - 1, 4, 2, outl);
-    px_rect(ctx, x - 10, y + 1, 10, 2, outl);
-    px_rect(ctx, x - 10, y + 3, 10, 3, body);
-    px_rect(ctx, x - 9, y + 6, 8, 1, belly);
-    px_rect(ctx, x - 8, y + 3, 1, 1, outl);
+  for (int r = 0; r < 12; r++) {
+    for (int c = 0; c < 22; c++) {
+      char ch = S[r][c];
+      if (ch == '.') continue;
+      GColor col;
+      switch (ch) {
+        case 'O': col = outl; break;
+        case 'D': col = dk; break;
+        case 'M': col = main_c; break;
+        case 'B': col = belly; break;
+        case 'F': col = fin_c; break;
+        case 'W': col = GColorWhite; break;
+        case 'E': col = outl; break;
+        default: continue;
+      }
+      int px = (dir > 0) ? (x0 + c) : (x0 + 21 - c);
+      int dy = (c <= 4) ? tail_dy : 0;
+      px_rect(ctx, px, y0 + r + dy, 1, 1, col);
+    }
   }
 }
 
-static void draw_bubble(GContext *ctx, int x, int y, const char *s) {
-  graphics_context_set_fill_color(ctx, cream());
-  graphics_fill_rect(ctx, GRect(x, y, 14, 14), 2, GCornersAll);
+static void draw_trophy_leap_fish(GContext *ctx, int cx, int cy,
+                                  GColor dk, GColor main_c, GColor belly, GColor fin_c) {
+  // 26x15 bold arching trophy fish leaping upward & right
+  static const char *const L[15] = {
+    "...........OOOOOO.........",
+    "..........ODFFFFOO........",
+    "........OODDDDDDDDOO......",
+    ".......ODDDDDMMMMMMDO.....",
+    "......ODDDDMMMMMMMMWEO....",
+    ".....ODDDDMMMMMMMMMWEO....",
+    "....ODDDDMMMMMDMMMMMMOO...",
+    "...OODMMMMMMMDDBBBBBBMO...",
+    "..ODFOOMMMMMBBBBBBBBBO....",
+    ".ODFFO.OOMMBBBBBBBBBBO....",
+    "ODFFO....OOBBBBBBBBBO.....",
+    "ODFO......OOOOOOOOOO......",
+    ".OO........OFFFFO.........",
+    "............OOOO..........",
+    ".........................."
+  };
+  int x0 = cx - 13, y0 = cy - 7;
+  GColor outl = ink();
+  for (int r = 0; r < 14; r++) {
+    for (int c = 0; c < 26; c++) {
+      char ch = L[r][c];
+      if (ch == '.') continue;
+      GColor col;
+      switch (ch) {
+        case 'O': col = outl; break;
+        case 'D': col = dk; break;
+        case 'M': col = main_c; break;
+        case 'B': col = belly; break;
+        case 'F': col = fin_c; break;
+        case 'W': col = GColorWhite; break;
+        case 'E': col = outl; break;
+        default: continue;
+      }
+      px_rect(ctx, x0 + c, y0 + r, 1, 1, col);
+    }
+  }
+}
+
+static void draw_bubble(GContext *ctx, int x, int y, const char *s, GColor bg) {
+  int tw = px_string_width(s, 1);
+  int bw = (tw + 10 < 15) ? 15 : (tw + 10);
+  graphics_context_set_fill_color(ctx, bg);
+  graphics_fill_rect(ctx, GRect(x, y, bw, 13), 2, GCornersAll);
   graphics_context_set_stroke_color(ctx, ink());
-  graphics_draw_rect(ctx, GRect(x, y, 14, 14));
-  px_rect(ctx, x + 3, y + 13, 2, 2, ink());
-  px_rect(ctx, x + 5, y + 15, 2, 2, ink());
-  draw_px_plain(ctx, x + 5, y + 3, s, 1, ink());
+  graphics_draw_rect(ctx, GRect(x, y, bw, 13));
+  px_rect(ctx, x + 4, y + 12, 3, 2, bg);
+  px_rect(ctx, x + 3, y + 13, 1, 2, ink());
+  px_rect(ctx, x + 6, y + 13, 1, 2, ink());
+  px_rect(ctx, x + 4, y + 14, 2, 1, ink());
+  draw_px_plain(ctx, x + (bw - tw) / 2, y + 4, s, 1, ink());
 }
 
-static void draw_fisherman(GContext *ctx, int x, int y, bool bent_rod, int wl_y) {
-  // Sitting fisherman with straw hat, outlined silhouette, curved rod.
-  GColor skin = rgb(255, 200, 150);
-  GColor hat  = rgb(235, 190, 90);
-  GColor hatd = rgb(180, 130, 50);
-  GColor shirt = rgb(70, 110, 235);
-  GColor shirtd = rgb(40, 60, 160);
-  GColor pants = rgb(60, 45, 70);
-  GColor boots = rgb(120, 75, 35);
-  // Straw hat (cone + brim with darker rim)
-  px_rect(ctx, x + 4, y - 5, 4, 2, hatd);
-  px_rect(ctx, x + 2, y - 3, 8, 3, hat);
-  px_rect(ctx, x, y - 1, 12, 2, hatd);
-  // Face
-  px_rect(ctx, x + 3, y + 1, 6, 5, skin);
-  px_rect(ctx, x + 7, y + 2, 1, 1, ink());       // eye
-  px_rect(ctx, x + 3, y + 5, 6, 1, rgb(230, 170, 120)); // jaw shade
-  // Shirt (two-tone + outline)
-  px_rect(ctx, x + 1, y + 6, 9, 7, shirt);
-  px_rect(ctx, x + 1, y + 6, 9, 1, shirtd);
-  px_rect(ctx, x + 1, y + 12, 9, 1, shirtd);
-  // Arm toward rod
-  px_rect(ctx, x + 9, y + 8, 6, 2, skin);
-  // Seated legs + boots
-  px_rect(ctx, x, y + 13, 11, 3, pants);
-  px_rect(ctx, x + 2, y + 16, 8, 2, boots);
-  // Rod: curved arc (hand -> mid -> tip), bent harder during Major.
-  graphics_context_set_stroke_color(ctx, rgb(120, 70, 30));
-  int hx = x + 15, hy = y + 9;
-  int mx, my, tx, ty;
-  if (bent_rod) {
-    mx = x + 28; my = y + 3; tx = x + 40; ty = y + 12;
-  } else {
-    mx = x + 27; my = y + 2; tx = x + 40; ty = y - 2;
+// Cozy rocking wooden fishing skiff + glowing bow lantern + detailed straw-hat angler
+// + graceful curved bamboo rod + bobber & submerged baited hook!
+static void draw_boat_and_angler(GContext *ctx, int bx, int wl_y,
+                                 PeriodState ps, DayPhase ph, int weather,
+                                 bool fresh) {
+  int bob_dy = (s_frame % 2 == 0) ? 0 : 1;
+  int by = wl_y + bob_dy; // hull waterline reference
+  bool lantern_on = (ph == PH_NIGHT || ph == PH_DUSK || weather >= 2);
+  bool bent_rod = (ps == PERIOD_MAJOR);
+
+  // ---- Bow lantern pole + warm glowing brass lantern (left bow of skiff) ----
+  int lx = bx + 5, ly = by - 19;
+  px_rect(ctx, bx + 7, by - 22, 2, 14, ink());
+  px_rect(ctx, bx + 7, by - 21, 1, 13, GColorWindsorTan);
+  px_rect(ctx, bx + 4, by - 22, 5, 2, ink()); // bracket arm
+  if (lantern_on) {
+    // Warm amber dither halo radiating around boat lantern
+    for (int dy = -8; dy <= 8; dy += 2) {
+      for (int dx = -8; dx <= 8; dx += 2) {
+        int d2 = dx * dx + dy * dy;
+        if (d2 >= 18 && d2 <= 64 && (((dx + dy) & 2) == 0)) {
+          px_rect(ctx, lx + dx, ly + dy, 1, 1,
+                  (d2 < 36) ? GColorPastelYellow : GColorChromeYellow);
+        }
+      }
+    }
   }
+  px_rect(ctx, lx - 3, ly - 3, 6, 7, ink());
+  px_rect(ctx, lx - 2, ly - 2, 4, 5, lantern_on ? GColorYellow : GColorBabyBlueEyes);
+  if (lantern_on) px_rect(ctx, lx - 1, ly - 1, 2, 3, GColorWhite);
+  px_rect(ctx, lx - 3, ly - 4, 6, 2, GColorWindsorTan);
+
+  // ---- Straw-hat angler seated inside the skiff (facing right) ----
+  int ax = bx + 20, ay = by - 24;
+  // Wide woven straw hat with red hatband
+  px_rect(ctx, ax + 3, ay - 6, 8,  1, ink());
+  px_rect(ctx, ax + 2, ay - 5, 10, 4, ink());
+  px_rect(ctx, ax + 3, ay - 5, 8,  3, GColorChromeYellow);
+  px_rect(ctx, ax + 3, ay - 3, 8,  1, GColorRed); // cozy red ribbon band!
+  px_rect(ctx, ax - 1, ay - 2, 16, 3, ink());
+  px_rect(ctx, ax,     ay - 1, 14, 1, GColorPastelYellow);
+  // Warm pixel face
+  px_rect(ctx, ax + 3, ay + 1, 8, 6, ink());
+  px_rect(ctx, ax + 4, ay + 1, 6, 5, GColorMelon);
+  px_rect(ctx, ax + 8, ay + 2, 1, 2, ink());       // bright eye
+  px_rect(ctx, ax + 4, ay + 5, 6, 1, GColorRajah); // warm jaw shadow
+  // Cozy fishing vest over shirt
+  px_rect(ctx, ax + 1, ay + 7, 11, 8, ink());
+  px_rect(ctx, ax + 2, ay + 7, 9,  7, GColorCobaltBlue);
+  px_rect(ctx, ax + 2, ay + 7, 4,  7, GColorWindsorTan); // vest front
+  px_rect(ctx, ax + 6, ay + 8, 5,  2, GColorPictonBlue); // highlight
+  // Outstretched arm gripping bamboo rod
+  px_rect(ctx, ax + 10, ay + 9, 7, 3, ink());
+  px_rect(ctx, ax + 10, ay + 10, 6, 2, GColorMelon);
+
+  // ---- Curved wooden fishing skiff hull (54px wide, 3-tone wood planks!) ----
+  // Painted AFTER angler lower torso so angler sits naturally INSIDE the boat!
+  // Rim / gunwale
+  px_rect(ctx, bx,     by - 10, 54, 3, ink());
+  px_rect(ctx, bx + 1, by - 9,  52, 2, GColorRajah);
+  // Upper wood plank
+  px_rect(ctx, bx + 2, by - 7,  50, 4, ink());
+  px_rect(ctx, bx + 3, by - 7,  48, 3, GColorWindsorTan);
+  // Trim stripe (warm cream/red nautical accent)
+  px_rect(ctx, bx + 4, by - 5,  46, 1, GColorPastelYellow);
+  // Lower tapered hull dipping into water
+  px_rect(ctx, bx + 5, by - 3,  44, 4, ink());
+  px_rect(ctx, bx + 6, by - 3,  42, 3, GColorBulgarianRose);
+  px_rect(ctx, bx + 9, by + 1,  36, 3, ink());
+  px_rect(ctx, bx + 10,by + 1,  34, 2, GColorBulgarianRose);
+  // Subtle wood rib joints
+  px_rect(ctx, bx + 16, by - 7, 1, 8, ink());
+  px_rect(ctx, bx + 36, by - 7, 1, 8, ink());
+  // Water foam wake hugging the boat hull
+  px_rect(ctx, bx + 2, by + 1, 50, 1, GColorWhite);
+  px_rect(ctx, bx + 6, by + 3, 42, 1, (ph == PH_NIGHT) ? GColorPictonBlue : GColorCeleste);
+
+  // ---- Bamboo fishing rod + line + bobber + submerged baited hook ----
+  int hx = ax + 16, hy = ay + 10;
+  int tx = bx + 84;
+  int mx = (hx + tx) / 2;
+  int my, ty;
+  if (bent_rod) {
+    // Dramatic taut curve during Major strike!
+    my = ay - 4;
+    ty = ay + 11;
+  } else {
+    my = ay + 1;
+    ty = ay - 7;
+  }
+  graphics_context_set_stroke_color(ctx, GColorWindsorTan);
   graphics_draw_line(ctx, GPoint(hx, hy), GPoint(mx, my));
   graphics_draw_line(ctx, GPoint(mx, my), GPoint(tx, ty));
-  // Rod tip highlight
-  px_rect(ctx, tx - 1, ty - 1, 2, 2, rgb(200, 140, 70));
-  // Fishing line from tip into the water
-  graphics_context_set_stroke_color(ctx, rgb(230, 230, 235));
-  graphics_draw_line(ctx, GPoint(tx + 1, ty + 1), GPoint(tx + 6, wl_y - 1));
+  graphics_context_set_stroke_color(ctx, GColorChromeYellow);
+  graphics_draw_line(ctx, GPoint(hx, hy - 1), GPoint(mx, my - 1));
+  px_rect(ctx, tx - 1, ty - 1, 2, 2, GColorPastelYellow);
+
+  int bob_x = tx + (bent_rod ? 4 : 2);
+  int bob_y = wl_y + (bent_rod ? 2 : 0);
+  // Line above water
+  graphics_context_set_stroke_color(ctx, GColorWhite);
+  graphics_draw_line(ctx, GPoint(tx, ty + 1), GPoint(bob_x, bob_y));
+  // Submerged fishing line + glowing baited hook (depth reacts to period!)
+  int hook_y = (ps == PERIOD_MAJOR) ? (wl_y + 20)
+             : (ps == PERIOD_MINOR) ? (wl_y + 15)
+             : (wl_y + 30);
+  if (hook_y > SCENE_H - 14) hook_y = SCENE_H - 14;
+  for (int y = bob_y + 3; y < hook_y; y += 2) {
+    px_rect(ctx, bob_x, y, 1, 1, (ph == PH_NIGHT) ? GColorPictonBlue : GColorCeleste);
+  }
+  // Tiny silver J-hook + warm bait dot
+  px_rect(ctx, bob_x,     hook_y,     2, 3, GColorWhite);
+  px_rect(ctx, bob_x - 2, hook_y + 2, 3, 1, GColorWhite);
+  px_rect(ctx, bob_x - 2, hook_y + 1, 2, 2, GColorSunsetOrange);
+
+  // Red & white floating pixel bobber + surface ripple
+  px_rect(ctx, bob_x - 2, bob_y - 2, 5, 5, ink());
+  px_rect(ctx, bob_x - 1, bob_y - 1, 3, 1, GColorRed);
+  px_rect(ctx, bob_x - 1, bob_y,     3, 2, GColorWhite);
+  if (bent_rod) {
+    // Active bobber splash during Major!
+    px_rect(ctx, bob_x - 7, wl_y,     15, 1, GColorWhite);
+    px_rect(ctx, bob_x - 5, wl_y - 3, 2,  2, GColorWhite);
+    px_rect(ctx, bob_x + 4, wl_y - 3, 2,  2, GColorWhite);
+  } else {
+    px_rect(ctx, bob_x - 5, wl_y + 1, 11, 1, GColorWhite);
+  }
+
+  // Expressive action bubble cleanly positioned above angler's hat
+  if (ps == PERIOD_MAJOR) {
+    draw_bubble(ctx, ax + 10, ay - 22, "!", GColorChromeYellow);
+  } else if (ps == PERIOD_NONE && fresh && (s_frame % 4 < 2)) {
+    draw_bubble(ctx, ax + 10, ay - 22, "Z", GColorWhite);
+  }
 }
 
 /* ------------------------------------------------------------- main scene */
@@ -481,92 +844,10 @@ static void scene_update(Layer *layer, GContext *ctx) {
   PeriodState ps = fresh ? current_period(&left_min) : PERIOD_NONE;
   double age = fresh ? s_data.moon_age_x100 / 100.0 : moon_age_days(time(NULL));
 
-  // ---- sky palette (warm) ----
-  GColor sky_top, sky_bot;
-  switch (ph) {
-    case PH_NIGHT: sky_top = rgb(30, 25, 70);   sky_bot = rgb(70, 45, 100); break;
-    case PH_DAWN:  sky_top = rgb(250, 140, 170); sky_bot = rgb(255, 200, 130); break;
-    case PH_DAY:   sky_top = rgb(70, 180, 240);  sky_bot = rgb(160, 220, 240); break;
-    case PH_DUSK:  sky_top = rgb(190, 80, 110);  sky_bot = rgb(255, 150, 70);  break;
-  }
-  px_rect(ctx, 0, 0, W, WL_HIGH / 2, sky_top);
-  px_rect(ctx, 0, WL_HIGH / 2, W, WL_HIGH - WL_HIGH / 2, sky_bot);
+  // Clear entire canvas dark ink (zero accidental white seams)
+  px_rect(ctx, 0, 0, W, H, ink());
 
-  // ---- stars (two sizes, night) ----
-  if (ph == PH_NIGHT) {
-    for (int i = 0; i < 12; i++) {
-      int x = hash1(i * 37 + 7) % W;
-      int y = hash1(i * 91 + 3) % (WL_HIGH - 30);
-      if (i % 3 == 0) px_rect(ctx, x, y, 2, 2, GColorWhite);
-      else px_rect(ctx, x, y, 1, 1, rgb(230, 220, 240));
-    }
-  }
-
-  // ---- clouds & weather ----
-  GColor cloud_c = (weather >= 2) ? rgb(190, 180, 190) : cream();
-  GColor cloud_s = (weather >= 2) ? rgb(130, 120, 140) : rgb(200, 195, 210);
-  int cloud_shift = (s_frame % 60) / 3;
-  if (weather == 0) {
-    draw_cloud(ctx, (W - 60 - cloud_shift + W) % W - 20, 36, cloud_c, cloud_s);
-  } else if (weather == 1) {
-    draw_cloud(ctx, 20 - cloud_shift / 2, 22, cloud_c, cloud_s);
-    draw_cloud(ctx, W / 2 - cloud_shift, 42, cloud_c, cloud_s);
-    draw_cloud(ctx, W - 60, 18, cloud_c, cloud_s);
-  } else {
-    draw_cloud(ctx, 10, 18, cloud_c, cloud_s);
-    draw_cloud(ctx, W / 2 - 20, 32, cloud_c, cloud_s);
-    draw_cloud(ctx, W - 70, 14, cloud_c, cloud_s);
-  }
-
-  // ---- sun / moon ----
-  if (ph == PH_DAY && weather < 2) {
-    double p = 0.5;
-    if (fresh && s_data.sunset_min > s_data.sunrise_min) {
-      int now = now_minutes();
-      p = (double)(now - s_data.sunrise_min) /
-          (double)(s_data.sunset_min - s_data.sunrise_min);
-      if (p < 0) p = 0;
-      if (p > 1) p = 1;
-    }
-    int sx = 20 + (int)(p * (W - 40));
-    int sy = WL_HIGH - 20 - (int)((WL_HIGH - 70) * sin(M_PI * p));
-    draw_sun(ctx, sx, sy, 7, rgb(255, 215, 60));
-  } else if (ph == PH_NIGHT) {
-#if defined(PBL_RECT)
-    draw_moon(ctx, W - 48, 44, 10, age);
-#else
-    draw_moon(ctx, W - 72, 44, 10, age);
-#endif
-  } else if (ph == PH_DAWN || ph == PH_DUSK) {
-    GColor sc = (ph == PH_DAWN) ? rgb(255, 200, 80) : rgb(255, 150, 60);
-    int sx = (ph == PH_DAWN) ? SHORE_W + 30 : W - 50;
-    draw_sun(ctx, sx, WL_HIGH - 14, 6, sc);
-    if (ph == PH_DUSK) draw_moon(ctx, 44, 34, 9, age);
-  }
-
-  // ---- shore: grass top + dirt cross-section with speckles + outline ----
-  GColor grass = rgb(60, 200, 80);
-  GColor grassd = rgb(30, 150, 50);
-  GColor dirt = rgb(165, 105, 50);
-  GColor dirtd = rgb(115, 65, 25);
-  px_rect(ctx, 0, WL_HIGH, SHORE_W, WL_LOW + 8 - WL_HIGH, dirt);
-  // dirt speckles (dither)
-  for (int i = 0; i < SHORE_W / 6; i++) {
-    int sx = hash1(i * 17) % (SHORE_W - 4);
-    int sy = WL_HIGH + 4 + hash1(i * 31) % (WL_LOW - WL_HIGH);
-    px_rect(ctx, sx, sy, 2, 2, dirtd);
-  }
-  // grass top band + outline edge
-  px_rect(ctx, 0, WL_HIGH - 8, SHORE_W, 8, grass);
-  px_rect(ctx, 0, WL_HIGH - 1, SHORE_W, 1, grassd);
-  // grass tufts
-  for (int i = 0; i < SHORE_W / 8; i++) {
-    px_rect(ctx, i * 8 + (i % 3), WL_HIGH - 11, 2, 3, rgb(110, 235, 120));
-  }
-  // right edge outline where shore meets water
-  px_rect(ctx, SHORE_W - 1, WL_HIGH - 8, 1, WL_LOW + 8 - WL_HIGH + 8, dirtd);
-
-  // ---- water level (rises around lunar transits) ----
+  // ---- water level (unchanged real lunar-transit formula) ----
   double wl = 0.5;
   if (fresh) {
     int t1 = s_data.transit_up, t2 = s_data.transit_down;
@@ -587,128 +868,418 @@ static void scene_update(Layer *layer, GContext *ctx) {
   }
   int wl_y = WL_HIGH + (int)((WL_LOW - WL_HIGH) * (1.0 - wl));
 
-  // ---- water: 3 bands + surface highlight + dither ripples + depth shadow ----
-  GColor w_surf = (ph == PH_NIGHT) ? rgb(120, 160, 220) : rgb(200, 245, 250);
-  GColor w_main = (ph == PH_NIGHT) ? rgb(20, 70, 140)  :
-                  (ph == PH_DAY)   ? rgb(0, 175, 220)  : rgb(0, 140, 200);
-  GColor w_deep = (ph == PH_NIGHT) ? rgb(10, 35, 80)   : rgb(0, 95, 150);
-  px_rect(ctx, SHORE_W, wl_y, W - SHORE_W, 3, w_surf);                     // surface
-  px_rect(ctx, SHORE_W, wl_y + 3, W - SHORE_W, SCENE_H - wl_y - 3, w_main);
-  px_rect(ctx, SHORE_W, SCENE_H - 16, W - SHORE_W, 16, w_deep);            // depths
-  // dither ripple rows (denser in rain)
-  int step = (weather >= 2) ? 6 : 12;
-  int rows = (weather >= 2) ? 3 : 2;
-  for (int r = 0; r < rows; r++) {
-    int ry = wl_y + 4 + r * 4;
-    for (int x = SHORE_W + (r % 2) * 3; x < W; x += step) {
-      if (((x / step) + s_frame + r) % 2 == 0)
-        px_rect(ctx, x, ry, 3, 1, w_surf);
+  // ---- 3-tier warm dithered sky (0 .. wl_y) ----
+  GColor sky_a, sky_b, sky_c;
+  if (ph == PH_NIGHT) {
+    sky_a = GColorOxfordBlue;
+    sky_b = GColorImperialPurple;
+    sky_c = GColorPurple;
+  } else if (weather >= 2) {
+    sky_a = GColorOxfordBlue;
+    sky_b = GColorMidnightGreen;
+    sky_c = GColorCadetBlue;
+  } else if (ph == PH_DAWN) {
+    sky_a = GColorSunsetOrange;
+    sky_b = GColorRajah;
+    sky_c = GColorPastelYellow;
+  } else if (ph == PH_DUSK) {
+    sky_a = GColorImperialPurple;
+    sky_b = GColorOrange;
+    sky_c = GColorChromeYellow;
+  } else {
+    sky_a = GColorVividCerulean;
+    sky_b = GColorPictonBlue;
+    sky_c = GColorCeleste;
+  }
+  int sy1 = wl_y * 36 / 100;
+  int sy2 = wl_y * 72 / 100;
+  px_rect(ctx, 0, 0,   W, sy1,       sky_a);
+  px_rect(ctx, 0, sy1, W, sy2 - sy1, sky_b);
+  px_rect(ctx, 0, sy2, W, wl_y - sy2, sky_c);
+  // Soft pixel dither bands between sky tiers
+  for (int y = sy1 - 2; y < sy1 + 2; y++) {
+    for (int x = (y & 1) * 2; x < W; x += 4)
+      px_rect(ctx, x, y, 2, 1, (y < sy1) ? sky_b : sky_a);
+  }
+  for (int y = sy2 - 2; y < sy2 + 2; y++) {
+    for (int x = (y & 1) * 2; x < W; x += 4)
+      px_rect(ctx, x, y, 2, 1, (y < sy2) ? sky_c : sky_b);
+  }
+
+  // ---- twinkling stars (night) ----
+  if (ph == PH_NIGHT) {
+    for (int i = 0; i < 20; i++) {
+      int sx = hash1(i * 37 + 11) % W;
+      int sy = hash1(i * 91 + 5) % (wl_y - 18);
+      if (i % 5 == 0) px_rect(ctx, sx, sy, 2, 2, GColorWhite);
+      else px_rect(ctx, sx, sy, 1, 1, GColorPastelYellow);
     }
   }
 
-  // ---- fish (solunar state visualization) ----
+  // ---- sun / real moon in open upper sky (positioned clear of centered clock) ----
+  if (ph == PH_DAY && weather < 2) {
+    double p = 0.5;
+    if (fresh && s_data.sunset_min > s_data.sunrise_min) {
+      int now = now_minutes();
+      p = (double)(now - s_data.sunrise_min) /
+          (double)(s_data.sunset_min - s_data.sunrise_min);
+      if (p < 0) p = 0;
+      if (p > 1) p = 1;
+    }
+#if defined(PBL_RECT)
+    int sx = (p < 0.5) ? (22 + (int)(p * 40)) : (W - 24 - (int)((1.0 - p) * 40));
+    int sy = 52 - (int)(26.0 * sin(M_PI * p));
+#else
+    int sx = (p < 0.5) ? 48 : (W - 48);
+    int sy = 62 - (int)(16.0 * sin(M_PI * p));
+#endif
+    draw_sun(ctx, sx, sy, 7, GColorChromeYellow, GColorOrange);
+  } else if (ph == PH_NIGHT) {
+#if defined(PBL_RECT)
+    draw_moon(ctx, W - 26, 26, 9, age, true);
+#else
+    draw_moon(ctx, W - 52, 54, 9, age, true);
+#endif
+  } else if (ph == PH_DAWN || ph == PH_DUSK) {
+    GColor sc = (ph == PH_DAWN) ? GColorChromeYellow : GColorOrange;
+    int sx = (ph == PH_DAWN) ? 34 : (W - 36);
+    draw_sun(ctx, sx, wl_y - 26, 6, sc, GColorRed);
+    if (ph == PH_DUSK) draw_moon(ctx, 28, 28, 7, age, true);
+  }
+
+  // ---- volumetric pixel clouds ----
+  GColor cl_hi  = (weather >= 2) ? GColorLightGray : GColorWhite;
+  GColor cl_mid = (weather >= 2) ? GColorLightGray : GColorWhite;
+  GColor cl_sh  = (weather >= 2) ? GColorDarkGray  : GColorBabyBlueEyes;
+  int cshift = (s_frame % 48) / 4;
+  if (weather == 0) {
+#if defined(PBL_RECT)
+    draw_cloud(ctx, W - 46 - cshift, 44, cl_hi, cl_mid, cl_sh);
+#else
+    draw_cloud(ctx, W - 76 - cshift / 2, 64, cl_hi, cl_mid, cl_sh);
+#endif
+  } else if (weather == 1) {
+    draw_cloud(ctx, 10 + cshift / 2, 46, cl_hi, cl_mid, cl_sh);
+    draw_cloud(ctx, W - 44 - cshift, 42, cl_hi, cl_mid, cl_sh);
+  } else {
+    draw_cloud(ctx, 8,          46, cl_hi, cl_mid, cl_sh);
+    draw_cloud(ctx, W / 2 - 14, 52, cl_hi, cl_mid, cl_sh);
+    draw_cloud(ctx, W - 44,     44, cl_hi, cl_mid, cl_sh);
+  }
+
+  // ---- distant coastal islands + working pixel lighthouse along wl_y ----
+  draw_coast_and_lighthouse(ctx, wl_y, ph, weather);
+
+  // ---- full-width underwater aquarium cross-section (0 .. W, wl_y .. SCENE_H) ----
+  GColor w_foam, w_hi, w_top, w_mid, w_deep, sand_hi, sand_dk, kelp_c, kelp_hi;
+  if (ph == PH_NIGHT) {
+    w_foam  = GColorLightGray;  w_hi   = GColorPictonBlue;
+    w_top   = GColorDukeBlue;   w_mid  = GColorOxfordBlue; w_deep = GColorBlack;
+    sand_hi = GColorDarkGray;   sand_dk= GColorOxfordBlue;
+    kelp_c  = GColorMidnightGreen; kelp_hi = GColorDarkGreen;
+  } else if (weather >= 2) {
+    w_foam  = GColorWhite;      w_hi   = GColorCeleste;
+    w_top   = GColorCadetBlue;  w_mid  = GColorMidnightGreen; w_deep = GColorOxfordBlue;
+    sand_hi = GColorWindsorTan; sand_dk= GColorBulgarianRose;
+    kelp_c  = GColorDarkGreen;  kelp_hi= GColorMayGreen;
+  } else if (ph == PH_DAWN || ph == PH_DUSK) {
+    w_foam  = GColorPastelYellow; w_hi = GColorRajah;
+    w_top   = GColorCobaltBlue; w_mid  = GColorOxfordBlue; w_deep = GColorBlack;
+    sand_hi = GColorRajah;      sand_dk= GColorWindsorTan;
+    kelp_c  = GColorDarkGreen;  kelp_hi= GColorMayGreen;
+  } else {
+    w_foam  = GColorWhite;      w_hi   = GColorCeleste;
+    w_top   = GColorVividCerulean; w_mid = GColorCobaltBlue; w_deep = GColorOxfordBlue;
+    sand_hi = GColorRajah;      sand_dk= GColorWindsorTan;
+    kelp_c  = GColorDarkGreen;  kelp_hi= GColorMayGreen;
+  }
+
   int water_h = SCENE_H - wl_y;
-  GColor fish_c[3]  = { rgb(245, 130, 70), rgb(245, 190, 190), rgb(180, 240, 180) };
-  GColor belly_c[3] = { rgb(255, 210, 160), rgb(255, 235, 225), rgb(235, 255, 230) };
+  int wy1 = wl_y + water_h * 34 / 100;
+  int wy2 = wl_y + water_h * 68 / 100;
+  px_rect(ctx, 0, wl_y, W, wy1 - wl_y, w_top);
+  px_rect(ctx, 0, wy1,  W, wy2 - wy1,  w_mid);
+  px_rect(ctx, 0, wy2,  W, SCENE_H - wy2, w_deep);
+
+  // Smooth dither seams between water depth bands
+  for (int y = wy1 - 2; y < wy1 + 2; y++) {
+    for (int x = (y & 1) * 2; x < W; x += 4)
+      px_rect(ctx, x, y, 2, 1, (y < wy1) ? w_mid : w_top);
+  }
+  for (int y = wy2 - 2; y < wy2 + 2; y++) {
+    for (int x = (y & 1) * 2; x < W; x += 4)
+      px_rect(ctx, x, y, 2, 1, (y < wy2) ? w_deep : w_mid);
+  }
+
+  // Diagonal shimmering underwater light shafts (sunbeams in day, moonbeams at night)
+  if (weather < 2) {
+    int ray_bases[3] = { W * 28 / 100, W * 58 / 100, W * 82 / 100 };
+    for (int r = 0; r < 3; r++) {
+      for (int dy = 3; dy < water_h - 14; dy += 3) {
+        int rx = ray_bases[r] - dy / 3;
+        int rw = 5 + dy / 10;
+        for (int dx = 0; dx < rw; dx += 3) {
+          if (((rx + dx + dy) & 3) == 0) {
+            px_rect(ctx, rx + dx, wl_y + dy, 2, 1,
+                    (dy < water_h / 2) ? w_hi : w_top);
+          }
+        }
+      }
+    }
+  }
+
+  // Full-width undulating sandy seabed + pebbles + swaying green kelp beds
+  for (int x = 0; x < W; x += 2) {
+    int sh = 8 + (int)(3.0 * sin(x * 0.055 + 0.8)) + (int)(1.5 * cos(x * 0.14));
+    px_rect(ctx, x, SCENE_H - sh,     2, 2,  sand_hi);
+    px_rect(ctx, x, SCENE_H - sh + 2, 2, sh, sand_dk);
+  }
+  // Seabed rocks & tiny shells
+  for (int x = 14; x < W - 12; x += 23) {
+    unsigned h = hash1((unsigned)x * 19u);
+    int ry = SCENE_H - 7 - (int)(h % 3);
+    px_rect(ctx, x, ry, 6, 3, ink());
+    px_rect(ctx, x + 1, ry, 4, 2, (ph == PH_NIGHT) ? GColorOxfordBlue : GColorDarkGray);
+  }
+  // Swaying underwater kelp stalks (animated gently with s_frame)
+  int kelp_xs[5] = { 24, 34, W - 42, W - 28, W - 18 };
+  for (int k = 0; k < 5; k++) {
+    int kx = kelp_xs[k];
+    int kh = 16 + (k % 3) * 7;
+    for (int step = 0; step < kh; step += 2) {
+      int sway = ((step / 4 + s_frame + k) % 2 == 0) ? 0 : 1;
+      px_rect(ctx, kx + sway, SCENE_H - 8 - step, 2, 2,
+              (step % 4 == 0) ? kelp_hi : kelp_c);
+    }
+  }
+
+  // Shimmering waterline foam & full-depth wave ripples
+  px_rect(ctx, 0, wl_y, W, 1, w_hi);
+  for (int x = 0; x < W; x += 6) {
+    int p = ((x / 6) + s_frame) % 3;
+    if (p != 2) px_rect(ctx, x, wl_y, 3, 1, w_foam);
+  }
+  int rstep = (weather >= 2) ? 10 : 16;
+  for (int ry = wl_y + 6; ry < SCENE_H - 14; ry += 8) {
+    GColor rc = (ry < wy1) ? w_hi : (ry < wy2) ? w_top : w_mid;
+    int off = (((ry - wl_y) / 8) * 5 + s_frame * 2) % rstep;
+    for (int x = 4 + off; x < W - 4; x += rstep) {
+      px_rect(ctx, x, ry, (ry < wy1) ? 5 : 4, 1, rc);
+      if (weather >= 2 && ry < wy1 && ((x + ry) % 2 == 0)) {
+        px_rect(ctx, x - 1, ry + 1, 7, 1, w_foam);
+      }
+    }
+  }
+
+  // ---- left wooden pier tide-post (visual tide gauge!) ----
+#if defined(PBL_RECT)
+  int pier_x = 3;
+  int boat_x = 22;
+#else
+  int pier_x = 22;
+  int boat_x = 42;
+#endif
+  draw_tide_pier_post(ctx, pier_x, wl_y, ph);
+
+  // ---- hero rocking wooden skiff + lantern + angler + rod + bobber ----
+  draw_boat_and_angler(ctx, boat_x, wl_y, ps, ph, weather, fresh);
+
+  // ---- detailed multi-species pixel fish (Major / Minor / Calm 3-state clarity) ----
+  GColor f_dk[3], f_main[3], f_belly[3], f_fin[3];
+  if (ps == PERIOD_NONE) {
+    // Calm: subdued darkened hues resting deep among the kelp
+    f_dk[0]    = GColorBlack;         f_main[0]  = GColorDarkGray;
+    f_belly[0] = GColorLightGray;     f_fin[0]   = GColorDarkGray;
+    f_dk[1]    = GColorBlack;         f_main[1]  = GColorMidnightGreen;
+    f_belly[1] = GColorCadetBlue;     f_fin[1]   = GColorOxfordBlue;
+    f_dk[2]    = GColorBlack;         f_main[2]  = GColorOxfordBlue;
+    f_belly[2] = GColorCadetBlue;     f_fin[2]   = GColorDarkGray;
+  } else {
+    // Major / Minor: vibrant warm sunlit game palettes
+    f_dk[0]    = GColorWindsorTan;       f_main[0]  = GColorChromeYellow;
+    f_belly[0] = GColorPastelYellow;     f_fin[0]   = GColorOrange;
+    f_dk[1]    = GColorDarkCandyAppleRed;f_main[1]  = GColorSunsetOrange;
+    f_belly[1] = GColorMelon;            f_fin[1]   = GColorChromeYellow;
+    f_dk[2]    = GColorDarkGreen;        f_main[2]  = GColorSpringBud;
+    f_belly[2] = GColorPastelYellow;     f_fin[2]   = GColorChromeYellow;
+  }
+
+  int min_fx = pier_x + 26;
+  int max_fx = W - 22;
+  int span_fx = max_fx - min_fx;
+  if (span_fx < 30) span_fx = 30;
+
   for (int i = 0; i < 3; i++) {
     int dir = (i % 2 == 0) ? 1 : -1;
-    int speed = (ps == PERIOD_NONE) ? 1 : 2;
-    int range = W - SHORE_W - 30;
-    int fx = SHORE_W + 12 + ((s_frame * speed + i * 37) % range);
-    if (dir < 0) fx = SHORE_W + 12 + (range - ((s_frame * speed + i * 37) % range));
-    int fy;
+    int spd = (ps == PERIOD_NONE) ? 2 : 4;
+    int prog = (s_frame * spd + i * 47 + 22) % span_fx;
+    int fx = (dir > 0) ? (min_fx + prog) : (max_fx - prog);
+
     if (ps == PERIOD_MAJOR && i == 0) {
-      // Jumping fish: leap cycle over 8 frames with splash particles.
-      int cyc = s_frame % 8;
-      int jh = (int)(18.0 * sin(M_PI * cyc / 7.0));
-      fy = wl_y - 8 - jh;
-      draw_fish(ctx, fx, fy, dir, fish_c[i], belly_c[i], s_frame);
-      if (cyc <= 1 || cyc >= 6) {
-        for (int k = 0; k < 6; k++)
-          px_rect(ctx, fx - 8 + k * 3, wl_y - 2 - (k % 4), 2, 2, cream());
+      // Heroic 26x15 golden trophy fish leaping HIGH out of the water on the right!
+      int cyc = (s_frame + 3) % 8;
+      int jh = 19 + (int)(12.0 * sin(M_PI * (double)cyc / 7.0));
+#if defined(PBL_RECT)
+      int lx = W - 48 + (cyc - 3) * 2;
+#else
+      int lx = W - 76 + (cyc - 3) * 2;
+#endif
+      int ly = wl_y - jh;
+      int launch_x = lx - 18;
+
+      // Shadowed droplet leap arc from waterline to airborne tail
+      for (int st = 0; st < 5; st++) {
+        double t = (double)st / 4.0;
+        int ax = launch_x + (int)(t * 15.0);
+        int ay = wl_y - 3 - (int)(sin(t * M_PI * 0.6) * (jh - 5));
+        px_rect(ctx, ax, ay + 1, 2, 2, w_top);
+        px_rect(ctx, ax, ay,     2, 2, GColorWhite);
       }
+      // Big splash crown + spray droplets on surface
+      px_rect(ctx, launch_x - 9,  wl_y,     20, 2, w_top);
+      px_rect(ctx, launch_x - 8,  wl_y - 1, 18, 2, GColorWhite);
+      px_rect(ctx, launch_x - 12, wl_y + 2, 26, 1, w_hi);
+      px_rect(ctx, launch_x - 6,  wl_y - 6, 2,  4, GColorWhite);
+      px_rect(ctx, launch_x + 1,  wl_y - 9, 2,  6, GColorWhite);
+      px_rect(ctx, launch_x + 8,  wl_y - 6, 2,  4, GColorWhite);
+      px_rect(ctx, lx - 15, ly + 4, 2, 2, w_top);
+      px_rect(ctx, lx - 14, ly + 3, 2, 2, GColorWhite);
+      px_rect(ctx, lx + 14, ly - 1, 2, 2, w_top);
+      px_rect(ctx, lx + 13, ly - 2, 2, 2, GColorWhite);
+
+      draw_trophy_leap_fish(ctx, lx, ly, f_dk[0], f_main[0], f_belly[0], f_fin[0]);
       continue;
     }
-    if (ps == PERIOD_MAJOR || ps == PERIOD_MINOR) {
-      fy = wl_y + 7 + i * 8;
-      if (ps == PERIOD_MINOR && (s_frame + i) % 5 == 0) fy -= 2;
+
+    int fy;
+    if (ps == PERIOD_MAJOR) {
+      fy = wl_y + 18 + (i - 1) * 20;
+    } else if (ps == PERIOD_MINOR) {
+      // Minor: grazing high near the surface + concentric feeding ripples + bubbles
+      if (i == 0) {
+        fx = boat_x + 106 + ((s_frame % 4) - 2) * 2;
+        if (fx > W - 26) fx = W - 26;
+        dir = -1; // facing toward the dangling baited hook!
+        fy = wl_y + 11 + ((s_frame % 2 == 0) ? -1 : 1);
+        int rx = fx - 9;
+        px_rect(ctx, rx - 10, wl_y + 1, 20, 1, w_mid);
+        px_rect(ctx, rx - 9,  wl_y,     18, 1, GColorWhite);
+        px_rect(ctx, rx - 13, wl_y + 3, 26, 1, GColorWhite);
+        px_rect(ctx, rx - 6,  wl_y + 5, 12, 1, w_hi);
+        px_rect(ctx, rx - 1,  wl_y - 4, 2,  2, w_top);
+        px_rect(ctx, rx - 1,  wl_y - 5, 2,  2, GColorWhite);
+      } else {
+        fy = wl_y + 16 + i * 13;
+        if (i == 1) {
+          px_rect(ctx, fx - 8, wl_y,     16, 1, GColorWhite);
+          px_rect(ctx, fx - 5, wl_y + 2, 10, 1, w_hi);
+        }
+      }
     } else {
-      fy = wl_y + water_h - 16 - i * 7;
+      // Calm: deep near the sandy seabed among kelp
+      fy = SCENE_H - 17 - i * 11;
+      if (fy < wl_y + 22) fy = wl_y + 22;
     }
-    if (fy + 10 > SCENE_H) fy = SCENE_H - 12;
-    draw_fish(ctx, fx, fy, dir, fish_c[i], belly_c[i], s_frame);
+    if (fy > SCENE_H - 14) fy = SCENE_H - 14;
+    draw_fish_swim(ctx, fx, fy, dir, f_dk[i], f_main[i], f_belly[i], f_fin[i], s_frame);
+
+    // Subtle rising underwater air bubble near active fish
+    if (ps != PERIOD_NONE && i == 1) {
+      int bub_y = fy - 10 - (s_frame % 6) * 2;
+      if (bub_y > wl_y + 3) px_rect(ctx, fx + 8 * dir, bub_y, 2, 2, GColorWhite);
+    }
   }
 
-  // ---- fisherman + rod (anchor, always present) ----
-  bool bent = (ps == PERIOD_MAJOR);
-  draw_fisherman(ctx, 14, WL_HIGH - 24, bent, wl_y);
-  if (ps == PERIOD_MAJOR) {
-    draw_bubble(ctx, 32, WL_HIGH - 44, "!");
-  } else if (ps == PERIOD_NONE && fresh) {
-    if (s_frame % 4 < 2) draw_bubble(ctx, 32, WL_HIGH - 44, "Z");
-  }
-
-  // ---- rain / snow overlay ----
+  // ---- rain / snow weather overlay ----
   if (weather == 2 || weather == 3) {
-    for (int i = 0; i < 18; i++) {
+    for (int i = 0; i < 26; i++) {
       int x = (hash1(i * 53) + s_frame * 7) % W;
       int y = (hash1(i * 97) + s_frame * 29) % wl_y;
-      if (weather == 3) px_rect(ctx, x, y, 2, 2, GColorWhite);
-      else px_rect(ctx, x, y, 1, 3, GColorWhite);
+      if (weather == 3) {
+        px_rect(ctx, x, y, 2, 2, GColorWhite);
+      } else {
+        px_rect(ctx, x, y, 1, 2, GColorWhite);
+        px_rect(ctx, x - 1, y + 2, 1, 2, GColorCeleste);
+      }
     }
   }
 
-  // ---- big outlined pixel time + date + score stars (no HUD box) ----
+  // ---- top-center chunky beveled 5x7 arcade pixel clock + date badge ----
   time_t now_t = time(NULL);
   struct tm *lt = localtime(&now_t);
   char tbuf[8];
-  if (clock_is_24h_style()) snprintf(tbuf, sizeof(tbuf), "%02d:%02d", lt->tm_hour, lt->tm_min);
-  else {
+  if (clock_is_24h_style()) {
+    snprintf(tbuf, sizeof(tbuf), "%02d:%02d", lt->tm_hour, lt->tm_min);
+  } else {
     int h12 = lt->tm_hour % 12; if (h12 == 0) h12 = 12;
     snprintf(tbuf, sizeof(tbuf), "%d:%02d", h12, lt->tm_min);
   }
-  draw_px_string(ctx, TM_X, TM_Y, tbuf, 4, cream(), ink());
+  int clock_sc = 3;
+  int cw = big_string_width(tbuf, clock_sc);
+  int cx = (W - cw) / 2;
+#if defined(PBL_RECT)
+  int cy = 7;
+#else
+  int cy = 17;
+#endif
+  draw_arcade_clock(ctx, cx, cy, tbuf, clock_sc,
+                    GColorWhite, GColorWhite, GColorPastelYellow, ink());
 
   static const char *wd[7] = { "SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT" };
   char dbuf[20];
   snprintf(dbuf, sizeof(dbuf), "%s %02d.%02d", wd[lt->tm_wday],
            lt->tm_mon + 1, lt->tm_mday);
-#if defined(PBL_RECT)
-  int dx = TM_X;
-#else
-  int dx = W / 2 - px_string_width(dbuf, 2) / 2;
-#endif
-  draw_px_string(ctx, dx, TM_Y + 24, dbuf, 2, cream(), ink());
+  int dw = px_string_width(dbuf, 2);
+  draw_px_string(ctx, (W - dw) / 2, cy + 25, dbuf, 2, cream(), ink());
 
-  // Activity stars under the date (gold, ink outline; gray when no data).
-  int score = fresh ? s_data.score : -1;
-  double stars = (score >= 0) ? score / 20.0 : 0;
+  // ---- unified RPG dark-slate & warm-gold framed footer plaque ----
+  GColor dock_bg  = s_invert ? cream() : ink();
+  GColor dock_fg  = s_invert ? ink()   : cream();
+  GColor dock_rim = s_invert ? ink()   : GColorChromeYellow;
+
+  px_rect(ctx, 0, DOCK_Y, W, H - DOCK_Y, dock_bg);
+  // Crisp warm-gold top frame rule separating diorama & RPG footer
+  px_rect(ctx, 0, DOCK_Y,     W, 1, ink());
+  px_rect(ctx, 0, DOCK_Y + 1, W, 1, dock_rim);
+
+  // 1) Integrated 24h Solunar Timeline Ribbon (5px tall, cleanly inset on round!)
 #if defined(PBL_RECT)
-  int st_x = TM_X;
+  int rib_x = 6, rib_w = W - 12;
 #else
-  int st_x = W / 2 - 28;
+  int rib_x = 46, rib_w = W - 92; // 168px centered safely inside round chord!
 #endif
-  for (int i = 0; i < 5; i++) {
-    GColor c = (score < 0) ? rgb(130, 120, 140)
-             : (stars > i) ? rgb(255, 200, 0) : rgb(130, 120, 140);
-    draw_star_shape(ctx, st_x + 6 + i * 11, TM_Y + 42, 4, c, ink());
-    if (score >= 0 && stars > i && stars < i + 1)
-      px_rect(ctx, st_x + 6 + i * 11, TM_Y + 38, 5, 9, sky_bot); // half
+  int rib_y = DOCK_Y + 4;
+  px_rect(ctx, rib_x, rib_y, rib_w, 5, s_invert ? GColorLightGray : GColorOxfordBlue);
+  int now = now_minutes();
+  for (int hh = 0; hh < 24; hh++) {
+    int cell_x = rib_x + hh * rib_w / 24;
+    int cell_w = (hh + 1) * rib_w / 24 - hh * rib_w / 24;
+    if (cell_w > 1) cell_w -= 1;
+    int kind = 0;
+    int mid = hh * 60 + 30;
+    for (int i = 0; i < 2; i++) {
+      if (fresh && in_period(mid, s_data.min_s[i], s_data.min_e[i])) kind = 1;
+      if (fresh && in_period(mid, s_data.maj_s[i], s_data.maj_e[i])) kind = 2;
+    }
+    if (kind == 2) px_rect(ctx, cell_x, rib_y,     cell_w, 5, GColorChromeYellow);
+    else if (kind == 1) px_rect(ctx, cell_x, rib_y + 2, cell_w, 3, GColorMayGreen);
   }
+  int cur_x = rib_x + now * rib_w / 1440;
+  px_rect(ctx, cur_x - 1, rib_y - 1, 3, 7, GColorRed);
+  px_rect(ctx, cur_x,     rib_y,     1, 5, GColorWhite);
 
-  // ---- status strip (cream, ink borders, pixel text + mini fish icon) ----
-  GColor strip_bg = s_invert ? ink() : cream();
-  GColor strip_fg = s_invert ? cream() : ink();
-  px_rect(ctx, 0, STRIP_Y, W, 16, strip_bg);
-  px_rect(ctx, 0, STRIP_Y, W, 2, strip_fg);
-  px_rect(ctx, 0, STRIP_Y + 14, W, 2, strip_fg);
-  char msg[40];
+  // 2) Color-coded Solunar Status Pill Row
+  char msg[32];
+  GColor pill_bg, pill_fg;
   if (!fresh) {
-    snprintf(msg, sizeof(msg), "WAITING FOR GPS...");
+    snprintf(msg, sizeof(msg), "WAITING FOR GPS");
+    pill_bg = GColorDarkGray; pill_fg = GColorWhite;
   } else if (ps == PERIOD_MAJOR) {
-    snprintf(msg, sizeof(msg), "MAJOR! %d MIN LEFT", left_min);
+    snprintf(msg, sizeof(msg), "MAJOR! %dM LEFT", left_min);
+    pill_bg = GColorChromeYellow; pill_fg = ink();
   } else if (ps == PERIOD_MINOR) {
-    snprintf(msg, sizeof(msg), "MINOR %d MIN LEFT", left_min);
+    snprintf(msg, sizeof(msg), "MINOR %dM LEFT", left_min);
+    pill_bg = GColorMayGreen; pill_fg = ink();
   } else {
     int nxt = next_period_start();
     if (nxt >= 0) {
@@ -717,62 +1288,64 @@ static void scene_update(Layer *layer, GContext *ctx) {
     } else {
       snprintf(msg, sizeof(msg), "CALM... ZZZ");
     }
+    pill_bg = s_invert ? ink() : GColorOxfordBlue;
+    pill_fg = cream();
   }
+  int st_y = DOCK_Y + 12;
   int mw = px_string_width(msg, 2);
-  int mx = (W - mw - 14) / 2;
-  draw_px_plain(ctx, mx + 14, STRIP_Y + 4, msg, 2, strip_fg);
-  // mini fish glyph left of the text
-  px_rect(ctx, mx + 4, STRIP_Y + 6, 6, 4, strip_fg);
-  px_rect(ctx, mx + 2, STRIP_Y + 7, 2, 2, strip_fg);
+  int pw = mw + 14;
+  int px0 = (W - pw) / 2;
+  graphics_context_set_fill_color(ctx, pill_bg);
+  graphics_fill_rect(ctx, GRect(px0, st_y, pw, 12), 2, GCornersAll);
+  draw_px_plain(ctx, px0 + 7, st_y + 1, msg, 2, pill_fg);
 
-  // ---- bottom info bar (ink bar, icons + values) ----
-  GColor info_bg = s_invert ? cream() : ink();
-  GColor info_fg = s_invert ? ink() : cream();
-  px_rect(ctx, 0, INFO_Y, W, 18, info_bg);
-  int ix = 8;
+  // 3) Crisp Iconized Bottom Metrics Row (Sunrise · Sunset · Moon% · Score)
+  int met_y = DOCK_Y + 27;
+#if defined(PBL_RECT)
+  int ix = 7;
+  int gap = 9;
+#else
+  int ix = 64;
+  int gap = 5;
+#endif
   if (fresh && s_data.sunrise_min >= 0 && s_data.sunset_min >= 0) {
     char b1[8], b2[8], ib[12];
     fmt_time(s_data.sunrise_min, b1, sizeof(b1));
     fmt_time(s_data.sunset_min, b2, sizeof(b2));
-    draw_sun(ctx, ix + 4, INFO_Y + 9, 3, rgb(255, 215, 60));
+    // Sunrise icon
+    graphics_context_set_fill_color(ctx, GColorChromeYellow);
+    graphics_fill_circle(ctx, GPoint(ix + 3, met_y + 4), 3);
+    px_rect(ctx, ix + 3, met_y - 1, 1, 1, GColorPastelYellow);
     snprintf(ib, sizeof(ib), "%s", b1);
-    draw_px_plain(ctx, ix + 10, INFO_Y + 6, ib, 1, info_fg);
-    ix += 10 + px_string_width(ib, 1) + 12;
-    draw_sun(ctx, ix + 4, INFO_Y + 9, 3, rgb(255, 150, 60));
+    draw_px_plain(ctx, ix + 8, met_y + 2, ib, 1, dock_fg);
+    ix += 8 + px_string_width(ib, 1) + gap;
+    // Sunset icon
+    graphics_context_set_fill_color(ctx, GColorOrange);
+    graphics_fill_circle(ctx, GPoint(ix + 3, met_y + 4), 3);
     snprintf(ib, sizeof(ib), "%s", b2);
-    draw_px_plain(ctx, ix + 10, INFO_Y + 6, ib, 1, info_fg);
-    ix += 10 + px_string_width(ib, 1) + 12;
-    draw_moon(ctx, ix + 4, INFO_Y + 9, 3, age);
+    draw_px_plain(ctx, ix + 8, met_y + 2, ib, 1, dock_fg);
+    ix += 8 + px_string_width(ib, 1) + gap;
+    // Real Moon phase mini-disc + illum %
+    draw_moon(ctx, ix + 4, met_y + 4, 3, age, false);
     snprintf(ib, sizeof(ib), "%d%%", (int)s_data.moon_illum);
-    draw_px_plain(ctx, ix + 10, INFO_Y + 6, ib, 1, info_fg);
+    draw_px_plain(ctx, ix + 10, met_y + 2, ib, 1, dock_fg);
+    ix += 10 + px_string_width(ib, 1) + gap;
   } else {
-    draw_px_plain(ctx, ix, INFO_Y + 6, "--", 1, info_fg);
+    draw_px_plain(ctx, ix, met_y + 2, "--", 1, dock_fg);
   }
-  // Score at the right edge: star glyph + value
   if (fresh) {
     char scb[12];
     snprintf(scb, sizeof(scb), "%d", (int)s_data.score);
+#if defined(PBL_RECT)
     int sw = px_string_width(scb, 1);
-    draw_star_shape(ctx, W - 8 - sw - 10, INFO_Y + 9, 4, rgb(255, 200, 0), ink());
-    draw_px_plain(ctx, W - 6 - sw, INFO_Y + 6, scb, 1, info_fg);
+    int rx = W - 7 - sw;
+    draw_pixel_star(ctx, rx - 6, met_y + 4, GColorChromeYellow, GColorPastelYellow);
+    draw_px_plain(ctx, rx, met_y + 2, scb, 1, dock_fg);
+#else
+    draw_pixel_star(ctx, ix + 3, met_y + 4, GColorChromeYellow, GColorPastelYellow);
+    draw_px_plain(ctx, ix + 9, met_y + 2, scb, 1, dock_fg);
+#endif
   }
-
-  // ---- 24h solunar band (bottom edge, 8px) ----
-  px_rect(ctx, 0, BAND_Y, W, 8, ink());
-  int now = now_minutes();
-  for (int hh = 0; hh < 24; hh++) {
-    int cell_x = hh * W / 24;
-    int cell_w = W / 24;
-    int kind = 0;
-    int mid = hh * 60 + 30;
-    for (int i = 0; i < 2; i++) {
-      if (fresh && in_period(mid, s_data.min_s[i], s_data.min_e[i])) kind = 1;
-      if (fresh && in_period(mid, s_data.maj_s[i], s_data.maj_e[i])) kind = 2;
-    }
-    if (kind == 2) px_rect(ctx, cell_x, BAND_Y, cell_w - 1, 8, rgb(255, 180, 60));
-    else if (kind == 1) px_rect(ctx, cell_x, BAND_Y + 4, cell_w - 1, 4, rgb(130, 210, 110));
-  }
-  px_rect(ctx, now / 60 * W / 24 + 1, BAND_Y, 2, 2, rgb(255, 70, 70));
 }
 
 /* ------------------------------------------------------------ detail page */
@@ -792,7 +1365,6 @@ static void detail_update(Layer *layer, GContext *ctx) {
   GColor fg = s_invert ? ink() : cream();
   graphics_context_set_fill_color(ctx, bg);
   graphics_fill_rect(ctx, b, 0, GCornerNone);
-  // Cream rounded frame in the reference card style.
   graphics_context_set_stroke_color(ctx, fg);
   graphics_draw_rect(ctx, GRect(5, 5, b.size.w - 10, b.size.h - 10));
 
@@ -819,7 +1391,7 @@ static void detail_update(Layer *layer, GContext *ctx) {
       fmt_time(ss[i], a, sizeof(a));
       fmt_time(ee[i], e, sizeof(e));
       snprintf(line, sizeof(line), "%s  %s-%s", lbl[i], a, e);
-      GColor dot = (i < 2) ? rgb(255, 180, 60) : rgb(130, 210, 110);
+      GColor dot = (i < 2) ? GColorChromeYellow : GColorMayGreen;
       px_rect(ctx, lx, y + 2, 8, 8, dot);
       draw_px_plain(ctx, lx + 14, y, line, 2, fg);
       y += 16;
@@ -839,7 +1411,7 @@ static void detail_update(Layer *layer, GContext *ctx) {
   double age = fresh ? s_data.moon_age_x100 / 100.0 : moon_age_days(time(NULL));
   double ill = fresh ? s_data.moon_illum / 100.0 : (1 - cos(2 * M_PI * age / SYNODIC_D)) / 2;
   int pidx = (int)(age / (SYNODIC_D / 8) + 0.5) % 8;
-  draw_moon(ctx, lx + 6, y + 6, 5, age);
+  draw_moon(ctx, lx + 6, y + 6, 5, age, false);
   snprintf(line, sizeof(line), "%s", phase_name(pidx));
   draw_px_plain(ctx, lx + 16, y, line, 2, fg);
   y += 16;
@@ -971,8 +1543,6 @@ static void init(void) {
   app_message_register_inbox_dropped(in_drop);
   app_message_open(256, 128);
 
-  // Pebble convention: watchface buttons are system-owned (launcher /
-  // timeline quickview), so the detail page toggles with a wrist tap.
   accel_tap_service_subscribe(tap_toggle);
 
   app_timer_register(1000, timer_cb, NULL);
