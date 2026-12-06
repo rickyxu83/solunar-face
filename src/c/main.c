@@ -67,8 +67,11 @@ enum {
   DETAIL_SINGLE_TAP   = 4,
   DETAIL_DOUBLE_TAP   = 5,
   DETAIL_FLICK        = 6,
-  DETAIL_OFF          = 7
+  DETAIL_OFF          = 7,
+  DETAIL_UP_DOWN_CHORD = 8
 };
+
+#define CHORD_WINDOW_MS 150
 
 #define WRIST_BURST_MS 10000
 
@@ -90,7 +93,7 @@ static bool s_show_press = true;
 static int s_anim_rate = 1;                         // 1 (default), 5, 30, 0 (off)
 static int s_anim_trigger = ANIM_TRIG_ALWAYS;       // 0 always (default), 1 wrist-raise 10s
 static int s_data_refresh = 30;                     // 15, 30 (default), 60 minutes
-static int s_detail_trigger = DETAIL_SELECT_SHORT;  // 0 Select short (default) .. 7 Off
+static int s_detail_trigger = DETAIL_SELECT_SHORT;  // 0 Select short (default) .. 8 Up+Down chord
 
 static Window *s_win;
 static Window *s_detail_win;
@@ -110,6 +113,8 @@ static bool s_was_tilted_away = false;
 static bool s_pending_tap = false;
 static uint64_t s_last_tap_ms = 0;
 static uint64_t s_last_toggle_ms = 0;
+static uint64_t s_chord_up_ms = 0;
+static uint64_t s_chord_down_ms = 0;
 
 /* ---------------------------------------------------------- layout consts */
 
@@ -1503,7 +1508,7 @@ static int normalize_data_refresh(int v) {
 }
 
 static int normalize_detail_trigger(int v) {
-  if (v >= DETAIL_SELECT_SHORT && v <= DETAIL_OFF) return v;
+  if (v >= DETAIL_SELECT_SHORT && v <= DETAIL_UP_DOWN_CHORD) return v;
   return DETAIL_SELECT_SHORT;
 }
 
@@ -1785,9 +1790,37 @@ static void btn_toggle_handler(ClickRecognizerRef recognizer, void *context) {
   toggle_detail_page(label);
 }
 
+static void chord_raw_down_handler(ClickRecognizerRef recognizer, void *context) {
+  (void)context;
+  if (s_detail_trigger != DETAIL_UP_DOWN_CHORD) return;
+  ButtonId bid = click_recognizer_get_button_id(recognizer);
+  uint64_t ts = now_epoch_ms();
+  if (bid == BUTTON_ID_UP) {
+    s_chord_up_ms = ts;
+  } else if (bid == BUTTON_ID_DOWN) {
+    s_chord_down_ms = ts;
+  } else {
+    return;
+  }
+
+  if (s_chord_up_ms > 0 && s_chord_down_ms > 0) {
+    uint64_t dt = (s_chord_up_ms >= s_chord_down_ms)
+                    ? (s_chord_up_ms - s_chord_down_ms)
+                    : (s_chord_down_ms - s_chord_up_ms);
+    if (dt <= CHORD_WINDOW_MS) {
+      s_chord_up_ms = 0;
+      s_chord_down_ms = 0;
+      if (!toggle_in_cooldown(ts)) {
+        s_last_toggle_ms = ts;
+        toggle_detail_page("chord_up_down");
+      }
+    }
+  }
+}
+
 static void main_click_provider(void *ctx) {
   (void)ctx;
-  // Bind ONLY the user-selected physical button; unselected buttons are untouched.
+  // Bind ONLY the user-selected physical button(s); unselected inputs are untouched.
   switch (s_detail_trigger) {
     case DETAIL_SELECT_SHORT:
       window_single_click_subscribe(BUTTON_ID_SELECT, btn_toggle_handler);
@@ -1800,6 +1833,10 @@ static void main_click_provider(void *ctx) {
       break;
     case DETAIL_DOWN_SHORT:
       window_single_click_subscribe(BUTTON_ID_DOWN, btn_toggle_handler);
+      break;
+    case DETAIL_UP_DOWN_CHORD:
+      window_raw_click_subscribe(BUTTON_ID_UP, chord_raw_down_handler, NULL, NULL);
+      window_raw_click_subscribe(BUTTON_ID_DOWN, chord_raw_down_handler, NULL, NULL);
       break;
     default:
       break;
@@ -1834,6 +1871,8 @@ static void sync_accel_subscriptions(void) {
 
 static void apply_detail_trigger(void) {
   s_pending_tap = false;
+  s_chord_up_ms = 0;
+  s_chord_down_ms = 0;
   if (s_win) window_set_click_config_provider(s_win, main_click_provider);
   if (s_detail_win) window_set_click_config_provider(s_detail_win, main_click_provider);
   sync_accel_subscriptions();

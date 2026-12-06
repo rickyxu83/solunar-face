@@ -78,6 +78,7 @@ var clayConfig = [
           { label: 'Select 长按 / Select long press', value: '1' },
           { label: 'Up 短按 / Up short press', value: '2' },
           { label: 'Down 短按 / Down short press', value: '3' },
+          { label: '上下同时按 / Up+Down chord', value: '8' },
           { label: '敲一下 / Single tap', value: '4' },
           { label: '敲两下 / Double tap', value: '5' },
           { label: '甩腕 / Wrist flick', value: '6' },
