@@ -238,6 +238,16 @@ static unsigned hash1(unsigned x) {
   return x;
 }
 
+static int bayer4_val(int x, int y) {
+  static const uint8_t B[4][4] = {
+    {  0,  8,  2, 10 },
+    { 12,  4, 14,  6 },
+    {  3, 11,  1,  9 },
+    { 15,  7, 13,  5 }
+  };
+  return (int)B[y & 3][x & 3];
+}
+
 static void fmt_time(int min, char *buf, size_t n) {
   if (min < 0) { snprintf(buf, n, "--"); return; }
   int m = ((min % 1440) + 1440) % 1440;
@@ -605,6 +615,186 @@ static void draw_cloud(GContext *ctx, int x, int y, GColor hi, GColor mid, GColo
   px_rect(ctx, x + 1,  y + 8, 25, 3, sh);
 }
 
+static void fog_palette(DayPhase ph, GColor *hi, GColor *mid, GColor *lo) {
+  if (ph == PH_NIGHT) {
+    *hi  = GColorCadetBlue;
+    *mid = GColorDarkGray;
+    *lo  = GColorOxfordBlue;
+  } else if (ph == PH_DAWN) {
+    *hi  = GColorPastelYellow;
+    *mid = GColorLightGray;
+    *lo  = GColorRajah;
+  } else if (ph == PH_DUSK) {
+    *hi  = GColorRajah;
+    *mid = GColorLightGray;
+    *lo  = GColorDarkGray;
+  } else {
+    *hi  = GColorWhite;
+    *mid = GColorLightGray;
+    *lo  = GColorCadetBlue;
+  }
+}
+
+// Soft scattered lighthouse halo & diffused wide fog-bloom beam (used ONLY in WX_FOG).
+// Replaces the sharp crisp beam cone with a soft, wide, rapidly-attenuating dithered glow.
+static void draw_fog_lighthouse_glow(GContext *ctx, int wl_y, DayPhase ph) {
+#if defined(PBL_RECT)
+  int lh_x = W - 24;
+#else
+  int lh_x = W - 44;
+#endif
+  int base_y = wl_y - 10;
+  int lan_y = base_y - 17;
+  bool night_like = (ph == PH_NIGHT || ph == PH_DUSK);
+
+  // 1) Wide soft scattered beam cone blooming leftward into the mist (rapid falloff)
+  int max_d = night_like ? 46 : 36;
+  for (int d = 3; d < max_d; d++) {
+    int bx = lh_x - d;
+    if (bx < 0) break;
+    // Much wider spread in fog than clear air
+    int half_h = 3 + (d * 2) / 5;
+    double dist_f = 1.0 - (double)d / (double)max_d;
+    // Rapid atmospheric attenuation in fog
+    double att = dist_f * dist_f;
+    for (int dy = -half_h; dy <= half_h; dy++) {
+      int y = lan_y + dy;
+      if (y < 46 || y >= wl_y) continue;
+      double lat = 1.0 - (double)abs(dy) / (double)(half_h + 1);
+      if (lat <= 0.0) continue;
+      double lum = att * lat * (night_like ? 1.15 : 0.85);
+      int thr = (int)(lum * 16.0);
+      if (thr > bayer4_val(bx, y)) {
+        GColor bc;
+        if (d < 14 && abs(dy) <= half_h / 2) {
+          bc = night_like ? GColorYellow : GColorPastelYellow;
+        } else if (d < 26 && lat > 0.45) {
+          bc = GColorPastelYellow;
+        } else {
+          bc = (ph == PH_NIGHT) ? GColorLightGray : GColorWhite;
+        }
+        px_rect(ctx, bx, y, 1, 1, bc);
+      }
+    }
+  }
+
+  // 2) Soft radial fog halo around the lantern room itself
+  int hr = night_like ? 13 : 10;
+  for (int dy = -hr; dy <= hr; dy++) {
+    int y = lan_y + dy;
+    if (y < 44 || y >= wl_y) continue;
+    for (int dx = -hr; dx <= hr; dx++) {
+      int x = lh_x + dx;
+      if (x < 0 || x >= W) continue;
+      int d2 = dx * dx + dy * dy;
+      if (d2 <= 10 || d2 > hr * hr) continue;
+      double r_norm = 1.0 - sqrt((double)d2) / (double)hr;
+      double lum = r_norm * r_norm * (night_like ? 1.25 : 0.90);
+      if ((int)(lum * 16.0) > bayer4_val(x, y)) {
+        GColor hc = (d2 < 38) ? GColorYellow : GColorPastelYellow;
+        px_rect(ctx, x, y, 1, 1, hc);
+      }
+    }
+  }
+
+  // Re-stamp crisp bright lantern core so halo blooms naturally outward from the lamp
+  px_rect(ctx, lh_x - 3, base_y - 19, 6, 4, GColorYellow);
+  px_rect(ctx, lh_x - 1, base_y - 18, 2, 2, GColorWhite);
+}
+
+// Organic, depth-layered Bayer-dithered fog banks (used ONLY in WX_FOG).
+// plane 0: heavy distance veil swallowing far hills & lower lighthouse (drawn behind boat)
+// plane 1: irregular billowing low mist hugging the water + whisper-light foreground wisps
+static void draw_fog_plane(GContext *ctx, int wl_y, DayPhase ph, int plane) {
+  GColor f_hi, f_mid, f_lo;
+  fog_palette(ph, &f_hi, &f_mid, &f_lo);
+  // Very slow horizontal drift during animation (1px every 2 frames)
+  double drift = (double)(s_frame % 120) * 0.5;
+
+  if (plane == 0) {
+    // ---- Heavy distance fog swallowing far coast & lighthouse ----
+    for (int x = 0; x < W; x++) {
+      double wx = (double)x + drift * 0.7;
+      // Irregular billowing upper crest of distant fog bank (no straight line!)
+      int top_y = wl_y - 24
+                - (int)(5.5 * sin(wx * 0.043 + 0.4))
+                - (int)(3.0 * cos(wx * 0.115 + 1.9));
+      if (top_y < 48) top_y = 48;
+      int span = wl_y - top_y;
+      if (span < 8) span = 8;
+
+      for (int y = top_y; y < wl_y; y++) {
+        double p = (double)(y - top_y) / (double)span; // 0 at top edge -> 1 at waterline
+        // Smooth nonlinear density ramp: feathered wispy crest -> heavy veil over distant coast
+        double dens = 0.14 + 0.64 * (p * (0.65 + 0.35 * p));
+        // Subtle organic horizontal density undulations so it never looks uniform
+        dens += 0.08 * sin(wx * 0.075 + (double)y * 0.22);
+        if (dens < 0.0) dens = 0.0;
+        if (dens > 0.84) dens = 0.84;
+
+        int thr = (int)(dens * 16.0);
+        int bv = bayer4_val(x, y);
+        if (thr > bv) {
+          GColor c = (p > 0.62) ? f_hi : (p > 0.25) ? f_mid : f_lo;
+          // At night keep distance fog moody blue-gray, not harsh bright patches
+          if (ph == PH_NIGHT && p < 0.72) c = (p > 0.35) ? f_mid : f_lo;
+          px_rect(ctx, x, y, 1, 1, c);
+        }
+      }
+    }
+  } else {
+    // ---- Plane 1A: Irregular billowing low mist bank hugging the water surface ----
+    for (int x = 0; x < W; x++) {
+      double wx1 = (double)x + drift * 1.1;
+      double wx2 = (double)x - drift * 0.4;
+      // Uneven pocketed billows with varying heights & natural thinner gaps
+      double wave = 0.55 * sin(wx1 * 0.052 + 1.1)
+                  + 0.30 * cos(wx2 * 0.128 + 2.6)
+                  + 0.15 * sin(wx1 * 0.21);
+      int top_y = wl_y - 4 - (int)((wave + 1.0) * 3.8);  // irregular crest ~wl_y-11..wl_y-4
+      int bot_y = wl_y + 4 + (int)((wave + 1.0) * 3.2);  // irregular base  ~wl_y+4..wl_y+10
+      if (bot_y > SCENE_H - 18) bot_y = SCENE_H - 18;
+      int mid_y = wl_y;
+
+      for (int y = top_y; y <= bot_y; y++) {
+        double edge;
+        if (y <= mid_y) {
+          edge = (double)(y - top_y + 1) / (double)(mid_y - top_y + 2);
+        } else {
+          edge = (double)(bot_y - y + 1) / (double)(bot_y - mid_y + 2);
+        }
+        // Pockets vary in thickness across x so no uniform strip forms
+        double pocket = 0.65 + 0.35 * sin(wx1 * 0.038 + 0.2);
+        double dens = edge * pocket * ((ph == PH_NIGHT) ? 0.56 : 0.68);
+        if ((int)(dens * 16.0) > bayer4_val(x, y)) {
+          GColor c = (abs(y - wl_y) <= 2) ? f_hi : f_mid;
+          px_rect(ctx, x, y, 1, 1, c);
+        }
+      }
+    }
+
+    // ---- Plane 1B: Whisper-light thin foreground veil over near boat/air ----
+    // Keeps boat & angler crisp while softly blending them into the misty air.
+    for (int x = 0; x < W; x++) {
+      double wx = (double)x + drift * 1.4;
+      int wisp_cy = wl_y - 16 + (int)(4.0 * sin(wx * 0.048 + 2.3));
+      int wisp_h  = 4 + (int)(2.5 * (1.0 + cos(wx * 0.092 + 0.7)));
+      // Natural breaks between wisps so boat/angler stay clear & legible
+      double env = 0.5 + 0.5 * sin(wx * 0.034 - 0.8);
+      if (env < 0.30) continue;
+      for (int dy = -wisp_h; dy <= wisp_h; dy++) {
+        int y = wisp_cy + dy;
+        if (y < 52 || y >= wl_y - 2) continue;
+        double fall = 1.0 - (double)abs(dy) / (double)(wisp_h + 1);
+        double dens = fall * env * ((ph == PH_NIGHT) ? 0.16 : 0.20);
+        if ((int)(dens * 16.0) > bayer4_val(x + 2, y + 1)) {
+          px_rect(ctx, x, y, 1, 1, f_hi);
+        }
+      }
+    }
+  }
+}
+
 // Distant rocky peninsula + working coastal pixel lighthouse on the right horizon.
 // Lantern lights up warm golden amber and casts a sweeping beam at Night / Dusk / Rain!
 static void draw_coast_and_lighthouse(GContext *ctx, int wl_y, DayPhase ph, int weather) {
@@ -617,8 +807,9 @@ static void draw_coast_and_lighthouse(GContext *ctx, int wl_y, DayPhase ph, int 
     mtn_far = GColorOxfordBlue; mtn_near = GColorBlack;
     rock_c = GColorBlack; tower_hi = GColorLightGray; tower_stripe = GColorDarkCandyAppleRed;
   } else if (weather == WX_FOG) {
+    // Heavily muted far coast palette so distant land recedes into the mist
     mtn_far = GColorLightGray; mtn_near = GColorCadetBlue;
-    rock_c = GColorDarkGray; tower_hi = GColorWhite; tower_stripe = GColorDarkCandyAppleRed;
+    rock_c = GColorDarkGray; tower_hi = GColorLightGray; tower_stripe = GColorBulgarianRose;
   } else if (weather == WX_OVERCAST) {
     mtn_far = GColorDarkGray; mtn_near = GColorCadetBlue;
     rock_c = GColorMidnightGreen; tower_hi = GColorLightGray; tower_stripe = GColorRed;
@@ -655,7 +846,8 @@ static void draw_coast_and_lighthouse(GContext *ctx, int wl_y, DayPhase ph, int 
 
   int base_y = wl_y - 10;
   // Sweeping golden lighthouse cone radiating continuously from lantern window
-  if (lit) {
+  // (In WX_FOG, a wide scattered fog-bloom beam is drawn by draw_fog_lighthouse_glow instead.)
+  if (lit && weather != WX_FOG) {
     int lan_y = base_y - 17;
     int max_d = (s_frame % 4 < 2) ? 54 : 44;
     for (int d = 4; d < max_d; d++) {
@@ -1107,9 +1299,10 @@ static void scene_update(Layer *layer, GContext *ctx) {
       sky_b = GColorOxfordBlue;
       sky_c = GColorImperialPurple;
     } else if (weather == WX_FOG) {
+      // Deep blue-gray nocturnal fog sky (never bright gray)
       sky_a = GColorOxfordBlue;
-      sky_b = GColorDarkGray;
-      sky_c = GColorCadetBlue;
+      sky_b = GColorOxfordBlue;
+      sky_c = GColorDarkGray;
     } else {
       sky_a = GColorOxfordBlue;
       sky_b = GColorImperialPurple;
@@ -1120,9 +1313,20 @@ static void scene_update(Layer *layer, GContext *ctx) {
     sky_b = GColorOxfordBlue;
     sky_c = GColorDarkGray;
   } else if (weather == WX_FOG) {
-    sky_a = GColorDarkGray;
-    sky_b = GColorCadetBlue;
-    sky_c = (ph == PH_DAWN || ph == PH_DUSK) ? GColorPastelYellow : GColorLightGray;
+    // Desaturated misty sky palette that shifts naturally with time of day
+    if (ph == PH_DAWN) {
+      sky_a = GColorDarkGray;
+      sky_b = GColorRajah;
+      sky_c = GColorPastelYellow;
+    } else if (ph == PH_DUSK) {
+      sky_a = GColorImperialPurple;
+      sky_b = GColorDarkGray;
+      sky_c = GColorRajah;
+    } else {
+      sky_a = GColorCadetBlue;
+      sky_b = GColorLightGray;
+      sky_c = GColorLightGray;
+    }
   } else if (weather == WX_RAIN || weather == WX_SNOW) {
     sky_a = GColorOxfordBlue;
     sky_b = GColorMidnightGreen;
@@ -1150,13 +1354,51 @@ static void scene_update(Layer *layer, GContext *ctx) {
   px_rect(ctx, 0, sy1, W, sy2 - sy1, sky_b);
   px_rect(ctx, 0, sy2, W, wl_y - sy2, sky_c);
   // Soft pixel dither bands between sky tiers
-  for (int y = sy1 - 2; y < sy1 + 2; y++) {
-    for (int x = (y & 1) * 2; x < W; x += 4)
-      px_rect(ctx, x, y, 2, 1, (y < sy1) ? sky_b : sky_a);
-  }
-  for (int y = sy2 - 2; y < sy2 + 2; y++) {
-    for (int x = (y & 1) * 2; x < W; x += 4)
-      px_rect(ctx, x, y, 2, 1, (y < sy2) ? sky_c : sky_b);
+  if (weather == WX_FOG) {
+    // Wide organic Bayer-dithered atmospheric sky gradient (no hard tier seams)
+    GColor f_hi, f_mid, f_lo;
+    fog_palette(ph, &f_hi, &f_mid, &f_lo);
+    int band1 = 10;
+    for (int y = sy1 - band1; y < sy1 + band1; y++) {
+      if (y < 0 || y >= wl_y) continue;
+      double p = (double)(y - (sy1 - band1)) / (double)(band1 * 2);
+      int thr = (int)(p * 16.0);
+      for (int x = 0; x < W; x++) {
+        px_rect(ctx, x, y, 1, 1, (thr > bayer4_val(x, y)) ? sky_b : sky_a);
+      }
+    }
+    // Smooth wide Bayer dither across sy2 (sky_b -> sky_c) so dusk/night have zero hard edge
+    int band2 = 12;
+    for (int y = sy2 - band2; y < sy2 + band2; y++) {
+      if (y < 0 || y >= wl_y) continue;
+      double p = (double)(y - (sy2 - band2)) / (double)(band2 * 2);
+      int thr = (int)(p * 16.0);
+      for (int x = 0; x < W; x++) {
+        px_rect(ctx, x, y, 1, 1, (thr > bayer4_val(x, y)) ? sky_c : sky_b);
+      }
+    }
+    // Gradually infuse lower sky with milky fog glow toward the horizon
+    int haze_top = sy2 - 10;
+    if (haze_top < 44) haze_top = 44;
+    for (int y = haze_top; y < wl_y; y++) {
+      double p = (double)(y - haze_top) / (double)(wl_y - haze_top);
+      double dens = p * p * ((ph == PH_NIGHT) ? 0.55 : 0.72);
+      int thr = (int)(dens * 16.0);
+      for (int x = 0; x < W; x++) {
+        if (thr > bayer4_val(x, y)) {
+          px_rect(ctx, x, y, 1, 1, (ph == PH_NIGHT && p < 0.70) ? f_mid : f_hi);
+        }
+      }
+    }
+  } else {
+    for (int y = sy1 - 2; y < sy1 + 2; y++) {
+      for (int x = (y & 1) * 2; x < W; x += 4)
+        px_rect(ctx, x, y, 2, 1, (y < sy1) ? sky_b : sky_a);
+    }
+    for (int y = sy2 - 2; y < sy2 + 2; y++) {
+      for (int x = (y & 1) * 2; x < W; x += 4)
+        px_rect(ctx, x, y, 2, 1, (y < sy2) ? sky_c : sky_b);
+    }
   }
 
   // ---- twinkling stars (night) ----
@@ -1193,11 +1435,13 @@ static void scene_update(Layer *layer, GContext *ctx) {
 #else
     draw_moon(ctx, W - 52, 54, 9, age, true);
 #endif
-  } else if (ph == PH_DAWN || ph == PH_DUSK) {
+  } else if ((ph == PH_DAWN || ph == PH_DUSK) && weather != WX_FOG) {
     GColor sc = (ph == PH_DAWN) ? GColorChromeYellow : GColorOrange;
     int sx = (ph == PH_DAWN) ? 34 : (W - 36);
     draw_sun(ctx, sx, wl_y - 26, 6, sc, GColorRed);
     if (ph == PH_DUSK) draw_moon(ctx, 28, 28, 7, age, true);
+  } else if (ph == PH_DUSK && weather == WX_FOG) {
+    draw_moon(ctx, 28, 28, 7, age, true);
   }
 
   // ---- volumetric pixel clouds ----
@@ -1222,8 +1466,28 @@ static void scene_update(Layer *layer, GContext *ctx) {
     draw_cloud(ctx, 10 + cshift / 2, 46, cl_hi, cl_mid, cl_sh);
     draw_cloud(ctx, W - 44 - cshift, 42, cl_hi, cl_mid, cl_sh);
   } else if (weather == WX_FOG) {
-    draw_cloud(ctx, 12 + cshift / 2, 46, cl_hi, cl_mid, cl_sh);
-    draw_cloud(ctx, W - 46 - cshift / 2, 44, cl_hi, cl_mid, cl_sh);
+    // Soft outlineless dithered high-mist puffs (no crisp black-outlined clouds in fog)
+    GColor f_hi, f_mid, f_lo;
+    fog_palette(ph, &f_hi, &f_mid, &f_lo);
+    int drift = (s_frame / 2) % 24;
+    int px_centers[2] = { 28 + drift / 2, W - 36 - drift / 2 };
+    int py_centers[2] = { 54, 52 };
+    for (int k = 0; k < 2; k++) {
+      for (int dy = -6; dy <= 6; dy++) {
+        int y = py_centers[k] + dy;
+        if (y < 44 || y >= wl_y) continue;
+        for (int dx = -22; dx <= 22; dx++) {
+          int x = px_centers[k] + dx;
+          if (x < 0 || x >= W) continue;
+          double nd = ((double)(dx * dx) / 484.0) + ((double)(dy * dy) / 36.0);
+          if (nd >= 1.0) continue;
+          double dens = (1.0 - nd) * ((ph == PH_NIGHT) ? 0.35 : 0.55);
+          if ((int)(dens * 16.0) > bayer4_val(x, y)) {
+            px_rect(ctx, x, y, 1, 1, (ph == PH_NIGHT) ? f_mid : f_hi);
+          }
+        }
+      }
+    }
   } else if (weather == WX_OVERCAST) {
     draw_cloud(ctx, 6 + cshift / 3,   44, cl_hi, cl_mid, cl_sh);
     draw_cloud(ctx, W / 2 - 26,       50, cl_hi, cl_mid, cl_sh);
@@ -1237,6 +1501,12 @@ static void scene_update(Layer *layer, GContext *ctx) {
 
   // ---- distant coastal islands + working pixel lighthouse along wl_y ----
   draw_coast_and_lighthouse(ctx, wl_y, ph, weather);
+
+  // ---- Fog Plane 1: heavy distance mist veiling far shore & lighthouse + diffused fog beam ----
+  if (weather == WX_FOG) {
+    draw_fog_plane(ctx, wl_y, ph, 0);
+    draw_fog_lighthouse_glow(ctx, wl_y, ph);
+  }
 
   // ---- full-width underwater aquarium cross-section (0 .. W, wl_y .. SCENE_H) ----
   GColor w_foam, w_hi, w_top, w_mid, w_deep, sand_hi, sand_dk, kelp_c, kelp_hi;
@@ -1503,24 +1773,8 @@ static void scene_update(Layer *layer, GContext *ctx) {
       }
     }
   } else if (weather == WX_FOG) {
-    // Rolling translucent coastal sea-mist bands across hills & waterline
-    int band_ys[4] = { wl_y - 25, wl_y - 16, wl_y - 7, wl_y + 2 };
-    int fog_shift = (s_frame * 2) % 16;
-    for (int b = 0; b < 4; b++) {
-      int by = band_ys[b];
-      if (by < 44) continue;
-      int bh = (b == 2) ? 4 : 3;
-      for (int dy = 0; dy < bh; dy++) {
-        int y = by + dy;
-        for (int x = (dy & 1) * 2; x < W; x += 4) {
-          // Soft drifting fog patches with natural wispy gaps
-          int seg = ((x + fog_shift + b * 19) / 14) & 3;
-          if (seg == 3 && dy != 1) continue;
-          GColor fc = ((b + dy) % 2 == 0) ? GColorWhite : GColorLightGray;
-          px_rect(ctx, x, y, 2, 1, fc);
-        }
-      }
-    }
+    // ---- Fog Plane 2 & 3: irregular low water-hugging mist + thin foreground veil ----
+    draw_fog_plane(ctx, wl_y, ph, 1);
   }
 
   // ---- top-center chunky beveled 5x7 arcade pixel clock + date badge ----
