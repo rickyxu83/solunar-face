@@ -21,29 +21,34 @@ var REFRESH_MS = 30 * 60 * 1000;
 var clayConfig = [
   {
     type: 'heading',
-    defaultValue: 'Solunar 设置 / Settings'
+    defaultValue: 'Solunar Cove 设置 / Settings'
   },
   {
-    type: 'toggle',
-    messageKey: 'Invert',
-    label: '反色 / Invert',
-    description: '仅作用于时间框、状态条与详情页文字区；像素场景保持彩色。 / Affects the HUD box, status strip and detail page only; the pixel scene stays colored.',
-    defaultValue: false
+    type: 'section',
+    items: [
+      {
+        type: 'toggle',
+        messageKey: 'Invert',
+        label: '反色 / Invert',
+        description: '仅作用于底部状态栏与详情页文字区；像素场景保持彩色。 / Affects the bottom dock and detail page text area only; the pixel scene stays colored.',
+        defaultValue: false
+      },
+      {
+        type: 'toggle',
+        messageKey: 'PressureShow',
+        label: '气压显示 / Show pressure',
+        description: '在详情页显示气压与近 3 小时趋势（获取失败时自动隐藏）。 / Show barometric pressure and 3h trend on the detail page (hidden automatically when fetch fails).',
+        defaultValue: true
+      }
+    ]
   },
   {
-    type: 'toggle',
-    messageKey: 'PressureShow',
-    label: '气压显示 / Show pressure',
-    description: '在详情页显示气压与近 3 小时趋势（获取失败时自动隐藏）。 / Show barometric pressure and 3h trend on the detail page (hidden automatically when fetch fails).',
-    defaultValue: true
+    type: 'submit',
+    defaultValue: '保存 / Save'
   }
 ];
 
-var clay = new Clay(clayConfig, function(minified) {
-  return function() {
-    // Clay-generated page is plain text; nothing to translate for v1.
-  };
-}());
+var clay = new Clay(clayConfig);
 
 /* ---------------------------------------------------------- Open-Meteo --- */
 
