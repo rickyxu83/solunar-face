@@ -93,12 +93,20 @@ enum {
 #define WRIST_AWAY_Z_MIN    -350   // watch previously tilted away from viewer (mg)
 
 // Dedicated 50 Hz bezel-tap detector (batch 5 -> 100 ms latency, 20 ms/sample):
-// tuned sensitivity-first for short, sharp mechanical bezel knocks on any axis.
-#define BEZEL_ACCEL_BATCH_SIZE 5
-#define BEZEL_JERK1_THRESH     260  // mg 20 ms L1 delta (|dx|+|dy|+|dz|)
-#define BEZEL_AXIS_THRESH      200  // mg 20 ms single-axis spike (X, Y, or Z)
-#define BEZEL_JERK2_THRESH     360  // mg 40 ms 2-sample peak-capture L1 delta
-#define BEZEL_JERK2_MIN1       130  // mg active 20 ms edge accompanying 40 ms peak
+// keeps v0.1.5 sensitivity thresholds, plus v0.1.6 waveform discrimination
+// (pulse width upper bound + tail decay + gravity-vector rotation upper bound)
+// to reject wrist raises / arm swings while preserving light bezel knocks.
+#define BEZEL_ACCEL_BATCH_SIZE   5
+#define BEZEL_JERK1_THRESH       260   // mg 20 ms L1 delta (|dx|+|dy|+|dz|)
+#define BEZEL_AXIS_THRESH        200   // mg 20 ms single-axis spike (X, Y, or Z)
+#define BEZEL_JERK2_THRESH       360   // mg 40 ms 2-sample peak-capture L1 delta
+#define BEZEL_JERK2_MIN1         130   // mg active 20 ms edge accompanying 40 ms peak
+#define BEZEL_HIST_LEN           12    // 240 ms pre-event ring buffer at 50 Hz
+#define BEZEL_EVAL_SAMPLES       5     // 100 ms post-onset verification window
+#define BEZEL_WIDTH_DEV_THRESH   130   // mg L1 deviation from pre-baseline counted as active pulse
+#define BEZEL_MAX_WIDTH_SAMPLES  3     // max 3 active samples (<= 60 ms); rejects 200ms+ wrist raise
+#define BEZEL_TAIL_MAX_JERK      160   // mg max L1 jerk at +80..+100 ms (must decay quickly)
+#define BEZEL_MIN_COS_ANGLE      0.951 // cos(18 deg): max gravity rotation across ~220 ms event window
 
 static SolData s_data;
 static bool s_invert = false;
@@ -128,6 +136,26 @@ static bool s_was_tilted_away = false;
 static bool s_pending_tap = false;
 static uint64_t s_last_tap_ms = 0;
 static uint64_t s_last_toggle_ms = 0;
+
+// 50 Hz bezel-tap waveform discriminator state
+typedef struct {
+  bool active;
+  bool from_hw_tap;
+  int32_t pre_ax, pre_ay, pre_az;    // pre-event anchor gravity (-160..-120 ms)
+  int32_t base_x, base_y, base_z;    // pre-onset baseline (-40..-20 ms)
+  int samples_seen;                  // 1..BEZEL_EVAL_SAMPLES (+20..+100 ms)
+  int active_width;                  // count of samples displaced from baseline
+  int tail_max_jerk;                 // max L1 jerk in settled tail (+80..+100 ms)
+  int32_t post_sx, post_sy, post_sz; // post-event gravity sum (+60..+100 ms)
+  int post_cnt;
+} BezelCandidate;
+
+static int16_t s_bh_x[BEZEL_HIST_LEN];
+static int16_t s_bh_y[BEZEL_HIST_LEN];
+static int16_t s_bh_z[BEZEL_HIST_LEN];
+static int s_bh_head = 0;
+static int s_bh_count = 0;
+static BezelCandidate s_bezel_cand;
 
 /* ---------------------------------------------------------- layout consts */
 
@@ -1716,6 +1744,57 @@ static void register_wrist_flick(uint64_t ts_ms, const char *src) {
   toggle_detail_page(src);
 }
 
+static void bezel_reset_state(void) {
+  s_bh_head = 0;
+  s_bh_count = 0;
+  memset(&s_bezel_cand, 0, sizeof(s_bezel_cand));
+}
+
+static void bezel_hist_push(int16_t x, int16_t y, int16_t z) {
+  s_bh_x[s_bh_head] = x;
+  s_bh_y[s_bh_head] = y;
+  s_bh_z[s_bh_head] = z;
+  s_bh_head = (s_bh_head + 1) % BEZEL_HIST_LEN;
+  if (s_bh_count < BEZEL_HIST_LEN) s_bh_count++;
+}
+
+// Average history samples at back-offsets [off_start .. off_end] (1 = most recent).
+static bool bezel_hist_avg(int off_start, int off_end,
+                           int32_t *ox, int32_t *oy, int32_t *oz) {
+  if (s_bh_count <= 0) return false;
+  if (off_end > s_bh_count) {
+    int shift = off_end - s_bh_count;
+    off_end -= shift;
+    off_start -= shift;
+  }
+  if (off_start < 1) off_start = 1;
+  if (off_end < off_start) off_end = off_start;
+
+  int32_t sx = 0, sy = 0, sz = 0;
+  int n = 0;
+  for (int off = off_start; off <= off_end && off <= s_bh_count; off++) {
+    int idx = (s_bh_head - off + BEZEL_HIST_LEN) % BEZEL_HIST_LEN;
+    sx += s_bh_x[idx];
+    sy += s_bh_y[idx];
+    sz += s_bh_z[idx];
+    n++;
+  }
+  if (n == 0) return false;
+  *ox = sx / n;
+  *oy = sy / n;
+  *oz = sz / n;
+  return true;
+}
+
+static double vec_cos_angle(int32_t ax, int32_t ay, int32_t az,
+                            int32_t bx, int32_t by, int32_t bz) {
+  double da = (double)ax * (double)ax + (double)ay * (double)ay + (double)az * (double)az;
+  double db = (double)bx * (double)bx + (double)by * (double)by + (double)bz * (double)bz;
+  if (da < 1.0 || db < 1.0) return 0.0;
+  double dot = (double)ax * (double)bx + (double)ay * (double)by + (double)az * (double)bz;
+  return dot / sqrt(da * db);
+}
+
 static void register_bezel_tap(uint64_t ts_ms, const char *src) {
   if (s_detail_trigger != DETAIL_BEZEL_TAP) return;
   if (s_anim_trigger == ANIM_TRIG_WRIST && s_anim_rate > 0 &&
@@ -1725,6 +1804,88 @@ static void register_bezel_tap(uint64_t ts_ms, const char *src) {
   if (toggle_in_cooldown(ts_ms)) return;
   s_last_toggle_ms = ts_ms;
   toggle_detail_page(src);
+}
+
+static void arm_bezel_candidate(uint64_t ts_ms, bool from_hw_tap) {
+  if (s_detail_trigger != DETAIL_BEZEL_TAP) return;
+  if (s_bezel_cand.active || toggle_in_cooldown(ts_ms)) return;
+  int32_t pax = 0, pay = 0, paz = 0;
+  int32_t bx = 0, by = 0, bz = 0;
+  if (!bezel_hist_avg(6, 8, &pax, &pay, &paz)) return;
+  if (!bezel_hist_avg(1, 2, &bx, &by, &bz)) return;
+
+  memset(&s_bezel_cand, 0, sizeof(s_bezel_cand));
+  s_bezel_cand.active = true;
+  s_bezel_cand.from_hw_tap = from_hw_tap;
+  s_bezel_cand.pre_ax = pax;
+  s_bezel_cand.pre_ay = pay;
+  s_bezel_cand.pre_az = paz;
+  s_bezel_cand.base_x = bx;
+  s_bezel_cand.base_y = by;
+  s_bezel_cand.base_z = bz;
+  s_bezel_cand.active_width = from_hw_tap ? 0 : 1;
+}
+
+static bool step_bezel_candidate(int16_t x, int16_t y, int16_t z, int jerk, uint64_t sample_ms) {
+  if (!s_bezel_cand.active) return false;
+
+  s_bezel_cand.samples_seen++;
+  int dev = abs((int)x - (int)s_bezel_cand.base_x) +
+            abs((int)y - (int)s_bezel_cand.base_y) +
+            abs((int)z - (int)s_bezel_cand.base_z);
+  if (dev >= BEZEL_WIDTH_DEV_THRESH) {
+    s_bezel_cand.active_width++;
+  }
+
+  // Tail window: +60..+100 ms for post-event gravity; +80..+100 ms for settled jerk
+  if (s_bezel_cand.samples_seen >= 3) {
+    s_bezel_cand.post_sx += x;
+    s_bezel_cand.post_sy += y;
+    s_bezel_cand.post_sz += z;
+    s_bezel_cand.post_cnt++;
+  }
+  if (s_bezel_cand.samples_seen >= 4 && jerk > s_bezel_cand.tail_max_jerk) {
+    s_bezel_cand.tail_max_jerk = jerk;
+  }
+
+  if (s_bezel_cand.samples_seen < BEZEL_EVAL_SAMPLES) return false;
+
+  // Evaluate waveform criteria:
+  // 1) Short pulse width (<= 60 ms displaced from baseline)
+  // 2) Rapid decay (settled tail at +80..+100 ms)
+  // 3) Minimal gravity-vector rotation (<= 18 deg across ~220 ms event window)
+  int32_t post_x = s_bezel_cand.post_sx / s_bezel_cand.post_cnt;
+  int32_t post_y = s_bezel_cand.post_sy / s_bezel_cand.post_cnt;
+  int32_t post_z = s_bezel_cand.post_sz / s_bezel_cand.post_cnt;
+
+  double c_full = vec_cos_angle(s_bezel_cand.pre_ax, s_bezel_cand.pre_ay, s_bezel_cand.pre_az,
+                                post_x, post_y, post_z);
+  double c_post = vec_cos_angle(s_bezel_cand.base_x, s_bezel_cand.base_y, s_bezel_cand.base_z,
+                                post_x, post_y, post_z);
+  double c_pre  = vec_cos_angle(s_bezel_cand.pre_ax, s_bezel_cand.pre_ay, s_bezel_cand.pre_az,
+                                s_bezel_cand.base_x, s_bezel_cand.base_y, s_bezel_cand.base_z);
+  double min_cos = c_full;
+  if (c_post < min_cos) min_cos = c_post;
+  if (c_pre  < min_cos) min_cos = c_pre;
+
+  bool width_ok = (s_bezel_cand.active_width <= BEZEL_MAX_WIDTH_SAMPLES);
+  bool decay_ok = (s_bezel_cand.tail_max_jerk <= BEZEL_TAIL_MAX_JERK);
+  bool angle_ok = (min_cos >= BEZEL_MIN_COS_ANGLE);
+  bool from_hw  = s_bezel_cand.from_hw_tap;
+  int width_v   = s_bezel_cand.active_width;
+  int tail_v    = s_bezel_cand.tail_max_jerk;
+
+  s_bezel_cand.active = false;
+
+  if (width_ok && decay_ok && angle_ok) {
+    register_bezel_tap(sample_ms, from_hw ? "bezel_hw" : "bezel_wave");
+    return true;
+  }
+
+  APP_LOG(APP_LOG_LEVEL_INFO,
+          "SOLUNAR_GESTURE bezel_reject w=%d tail=%d cos1000=%d",
+          width_v, tail_v, (int)(min_cos * 1000.0));
+  return false;
 }
 
 static void accel_data_handler(AccelData *data, uint32_t num_samples) {
@@ -1739,6 +1900,7 @@ static void accel_data_handler(AccelData *data, uint32_t num_samples) {
       // Ignore watch vibration so incoming notifications never false-trigger
       s_accel_has_prev = false;
       s_accel_has_prev2 = false;
+      bezel_reset_state();
       continue;
     }
 
@@ -1771,23 +1933,28 @@ static void accel_data_handler(AccelData *data, uint32_t num_samples) {
       int jerk = xy_jerk + dz;
 
       if (s_detail_trigger == DETAIL_BEZEL_TAP) {
-        // Dedicated 50 Hz short-hard-pulse bezel knock detector (X/Y/Z omnidirectional)
-        int max_d1 = dx;
-        if (dy > max_d1) max_d1 = dy;
-        if (dz > max_d1) max_d1 = dz;
-
-        bool hit = (jerk >= BEZEL_JERK1_THRESH) || (max_d1 >= BEZEL_AXIS_THRESH);
-        if (!hit && s_accel_has_prev2) {
-          int jerk2 = abs((int)x - (int)s_prev2_x) +
-                      abs((int)y - (int)s_prev2_y) +
-                      abs((int)z - (int)s_prev2_z);
-          if (jerk2 >= BEZEL_JERK2_THRESH && jerk >= BEZEL_JERK2_MIN1) {
-            hit = true;
+        // Dedicated 50 Hz bezel knock detector with waveform + gravity-angle discrimination
+        if (s_bezel_cand.active) {
+          if (step_bezel_candidate(x, y, z, jerk, sample_ms)) {
+            wrist_woke_in_batch = true;
           }
-        }
-        if (hit) {
-          register_bezel_tap(sample_ms, "bezel_accel");
-          wrist_woke_in_batch = true;
+        } else {
+          int max_d1 = dx;
+          if (dy > max_d1) max_d1 = dy;
+          if (dz > max_d1) max_d1 = dz;
+
+          bool hit = (jerk >= BEZEL_JERK1_THRESH) || (max_d1 >= BEZEL_AXIS_THRESH);
+          if (!hit && s_accel_has_prev2) {
+            int jerk2 = abs((int)x - (int)s_prev2_x) +
+                        abs((int)y - (int)s_prev2_y) +
+                        abs((int)z - (int)s_prev2_z);
+            if (jerk2 >= BEZEL_JERK2_THRESH && jerk >= BEZEL_JERK2_MIN1) {
+              hit = true;
+            }
+          }
+          if (hit) {
+            arm_bezel_candidate(sample_ms, false);
+          }
         }
       } else {
         // Flick trigger (rotational/lateral wrist flick)
@@ -1810,6 +1977,10 @@ static void accel_data_handler(AccelData *data, uint32_t num_samples) {
       }
     }
 
+    if (s_accel_mode == ACCEL_MODE_BEZEL) {
+      bezel_hist_push(x, y, z);
+    }
+
     if (s_accel_has_prev) {
       s_prev2_x = s_prev_x;
       s_prev2_y = s_prev_y;
@@ -1825,11 +1996,13 @@ static void accel_data_handler(AccelData *data, uint32_t num_samples) {
 
 // Supplementary hardware tap interrupt: catches ultra-brief (<20ms) knocks
 // via the accelerometer ASIC DSP on any axis (X/Y/Z).
+// In Bezel tap mode, arms the same waveform/angle verifier instead of firing
+// blindly so Pebble's hardware flick-on-wrist-raise interrupt cannot false-trigger.
 static void tap_supplement_cb(AccelAxisType axis, int32_t dir) {
   (void)dir;
   uint64_t ts = now_epoch_ms();
   if (s_detail_trigger == DETAIL_BEZEL_TAP) {
-    register_bezel_tap(ts, "hw_bezel_tap");
+    arm_bezel_candidate(ts, true);
     return;
   }
   if (s_detail_trigger == DETAIL_FLICK && axis != ACCEL_AXIS_Z) {
@@ -1889,6 +2062,7 @@ static void sync_accel_subscriptions(void) {
     s_accel_has_prev = false;
     s_accel_has_prev2 = false;
     s_pending_tap = false;
+    bezel_reset_state();
   }
 
   if (target_mode == ACCEL_MODE_BEZEL) {
