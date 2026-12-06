@@ -71,26 +71,30 @@ static bool wx_is_choppy(int w) {
 #define PERSIST_INVERT          1
 #define PERSIST_PRESS           2
 #define PERSIST_DATA            3
-#define PERSIST_ANIM_RATE       4
-#define PERSIST_ANIM_TRIGGER    5
+#define PERSIST_ANIM_RATE       4   // legacy (v0.1.1..v0.1.12); read-only migration source
+#define PERSIST_ANIM_TRIGGER    5   // legacy retired; never reuse
 #define PERSIST_DATA_REFRESH    6
 #define PERSIST_SMART_LIGHT     7
+#define PERSIST_ANIM_MODE       8   // v0.1.13: 0 off, 1 while looking (default)
 
 enum {
-  ANIM_TRIG_ALWAYS = 0,
-  ANIM_TRIG_WRIST  = 1
+  ANIM_MODE_OFF     = 0,
+  ANIM_MODE_LOOKING = 1
 };
 
-#define WRIST_BURST_MS 10000
+#define ANIM_FRAME_MS          1000  // 1 fps playback while actively looking
+#define GAZE_AWAY_FREEZE_MS    1500  // freeze ~1.5 s after lowering wrist away
+#define INTERACT_WINDOW_MS     10000 // ~10 s playback fallback window on interaction
+#define GAZE_POSE_DEBOUNCE     3     // 3 * 20 ms = 60 ms sustained pose change
 
 // Always-on 50 Hz bezel-tap detector (batch 5 -> 100 ms latency, 20 ms/sample):
 // sole detail-page trigger, with waveform discrimination (pulse width <= 60 ms,
-// rapid tail decay, gravity-vector rotation <= 18 deg) and 900 ms cooldown.
-// Also feeds wrist-raise animation trigger (AnimTrigger = Wrist raise).
+// rapid tail decay, gravity-vector rotation <= 18 deg), +/-300 ms wrist-raise
+// guardrail (<= 26 deg), and 900 ms cooldown.
+// Also feeds gaze viewing-pose animation (AnimMode = While looking) & Smart Raise Light.
 #define TOGGLE_COOLDOWN_MS       900   // lockout after toggle so bounce cannot re-trigger
-#define WRIST_MOTION_THRESH      320   // mg L1 delta for wrist-raise animation wake
 #define WRIST_VIEW_Z_MAX        -580   // watch face roughly facing viewer (mg)
-#define WRIST_AWAY_Z_MIN        -350   // watch previously tilted away from viewer (mg)
+#define WRIST_AWAY_Z_MIN        -350   // watch tilted away from viewer (mg)
 
 #define BEZEL_ACCEL_BATCH_SIZE   5
 #define BEZEL_JERK1_THRESH       260   // mg 20 ms L1 delta (|dx|+|dy|+|dz|)
@@ -134,8 +138,7 @@ static bool s_weather_live = false;                 // live weather received in 
 static bool s_invert = false;
 static bool s_show_press = true;
 static bool s_smart_light = false;                  // Smart Raise Light (default off)
-static int s_anim_rate = 1;                         // 1 (default), 5, 30, 0 (off)
-static int s_anim_trigger = ANIM_TRIG_ALWAYS;       // 0 always (default), 1 wrist-raise 10s
+static int s_anim_mode = ANIM_MODE_LOOKING;         // 0 off, 1 while looking (default)
 static int s_data_refresh = 30;                     // 15, 30 (default), 60 minutes
 
 static Window *s_win;
@@ -144,16 +147,21 @@ static Layer *s_scene;
 static Layer *s_detail_layer;
 static int s_frame = 0;
 
+// Gaze-driven animation state (zero timers run when frozen!)
 static AppTimer *s_anim_timer = NULL;
-static AppTimer *s_burst_timer = NULL;
-static bool s_burst_active = false;
+static AppTimer *s_away_timer = NULL;
+static AppTimer *s_interact_timer = NULL;
+static bool s_anim_playing = false;
+static bool s_gaze_viewing = false;
+static bool s_interact_active = false;
+static int s_gaze_view_cnt = 0;
+static int s_gaze_away_cnt = 0;
 
-// Always-on 50 Hz bezel-tap + wrist-raise detector state
+// Always-on 50 Hz bezel-tap + gaze + smart-raise detector state
 static bool s_accel_has_prev = false;
 static bool s_accel_has_prev2 = false;
 static int16_t s_prev_x = 0, s_prev_y = 0, s_prev_z = 0;
 static int16_t s_prev2_x = 0, s_prev2_y = 0, s_prev2_z = 0;
-static bool s_was_tilted_away = false;
 static uint64_t s_last_toggle_ms = 0;
 
 // 50 Hz bezel-tap waveform discriminator + +/-300 ms wrist-raise guardrail state
@@ -2018,13 +2026,8 @@ static void detail_update(Layer *layer, GContext *ctx) {
 
 /* ------------------------------------------------------------ input/timers */
 
-static int normalize_anim_rate(int v) {
-  if (v == 0 || v == 1 || v == 5 || v == 30) return v;
-  return 1;
-}
-
-static int normalize_anim_trigger(int v) {
-  return (v == ANIM_TRIG_WRIST) ? ANIM_TRIG_WRIST : ANIM_TRIG_ALWAYS;
+static int normalize_anim_mode(int v) {
+  return (v == ANIM_MODE_OFF) ? ANIM_MODE_OFF : ANIM_MODE_LOOKING;
 }
 
 static int normalize_data_refresh(int v) {
@@ -2032,103 +2035,140 @@ static int normalize_data_refresh(int v) {
   return 30;
 }
 
-static int anim_interval_ms(void) {
-  if (s_anim_rate == 1) return 1000;
-  if (s_anim_rate == 5) return 5000;
-  if (s_anim_rate == 30) return 30000;
-  return 0;
-}
-
-static void stop_anim_timers(void) {
+static void cancel_anim_timer(void) {
   if (s_anim_timer) {
     app_timer_cancel(s_anim_timer);
     s_anim_timer = NULL;
   }
-  if (s_burst_timer) {
-    app_timer_cancel(s_burst_timer);
-    s_burst_timer = NULL;
+}
+
+static void cancel_away_timer(void) {
+  if (s_away_timer) {
+    app_timer_cancel(s_away_timer);
+    s_away_timer = NULL;
   }
+}
+
+static void cancel_interact_timer(void) {
+  if (s_interact_timer) {
+    app_timer_cancel(s_interact_timer);
+    s_interact_timer = NULL;
+  }
+  s_interact_active = false;
+}
+
+static void stop_anim_timers(void) {
+  cancel_anim_timer();
+  cancel_away_timer();
+  cancel_interact_timer();
+}
+
+static void freeze_animation(const char *reason) {
+  bool was_playing = s_anim_playing;
+  stop_anim_timers();
+  s_anim_playing = false;
+  // Always settle on canonical static frame 0 (level boat, peak heroic leap in Major)
+  bool frame_reset = (s_frame != 0);
+  s_frame = 0;
+  if (s_scene && (was_playing || frame_reset)) {
+    layer_mark_dirty(s_scene);
+  }
+  APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_ANIM freeze reason=%s was=%d frame=%d",
+          reason, was_playing ? 1 : 0, s_frame);
 }
 
 static void timer_cb(void *data) {
   (void)data;
   s_anim_timer = NULL;
-  if (s_anim_rate == 0) return;
-  if (s_anim_trigger == ANIM_TRIG_WRIST && !s_burst_active) return;
-
-  s_frame++;
-  if (s_scene) layer_mark_dirty(s_scene);
-  if (s_anim_trigger == ANIM_TRIG_WRIST) {
-    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_ANIM burst_tick frame=%d", s_frame);
-  }
-
-  int ms = anim_interval_ms();
-  if (ms > 0) {
-    s_anim_timer = app_timer_register((uint32_t)ms, timer_cb, NULL);
-  }
-}
-
-static void burst_end_cb(void *data) {
-  (void)data;
-  s_burst_timer = NULL;
-  s_burst_active = false;
-  if (s_anim_timer) {
-    app_timer_cancel(s_anim_timer);
-    s_anim_timer = NULL;
-  }
-  if (s_scene) layer_mark_dirty(s_scene);
-  APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_ANIM burst_end static frame=%d", s_frame);
-}
-
-static void trigger_wrist_burst(const char *reason) {
-  if (s_anim_rate == 0 || s_anim_trigger != ANIM_TRIG_WRIST) return;
-  int ms = anim_interval_ms();
-  if (ms <= 0) return;
-
-  bool was_active = s_burst_active;
-  s_burst_active = true;
-
-  if (s_burst_timer) {
-    app_timer_cancel(s_burst_timer);
-    s_burst_timer = NULL;
-  }
-  s_burst_timer = app_timer_register(WRIST_BURST_MS, burst_end_cb, NULL);
-
-  s_frame++;
-  if (s_scene) layer_mark_dirty(s_scene);
-
-  if (s_anim_timer) {
-    app_timer_cancel(s_anim_timer);
-    s_anim_timer = NULL;
-  }
-  s_anim_timer = app_timer_register((uint32_t)ms, timer_cb, NULL);
-
-  APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_ANIM burst_start reason=%s was=%d rate=%ds frame=%d",
-          reason, was_active ? 1 : 0, s_anim_rate, s_frame);
-}
-
-static void apply_anim_policy(bool wake_burst) {
-  stop_anim_timers();
-  s_burst_active = false;
-  int ms = anim_interval_ms();
-  if (ms <= 0) {
-    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_ANIM policy=off frame=%d", s_frame);
+  if (s_anim_mode != ANIM_MODE_LOOKING || !s_anim_playing ||
+      window_stack_get_top_window() != s_win) {
     return;
   }
-  if (s_anim_trigger == ANIM_TRIG_ALWAYS) {
-    s_anim_timer = app_timer_register((uint32_t)ms, timer_cb, NULL);
+  s_frame++;
+  if (s_scene) layer_mark_dirty(s_scene);
+  APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_ANIM tick frame=%d view=%d inter=%d",
+          s_frame, s_gaze_viewing ? 1 : 0, s_interact_active ? 1 : 0);
+  s_anim_timer = app_timer_register(ANIM_FRAME_MS, timer_cb, NULL);
+}
+
+static void start_anim_playing(const char *reason) {
+  if (s_anim_mode != ANIM_MODE_LOOKING) return;
+  if (window_stack_get_top_window() != s_win) return;
+
+  cancel_away_timer();
+  if (s_anim_playing && s_anim_timer) return;
+
+  s_anim_playing = true;
+  s_frame++;
+  if (s_scene) layer_mark_dirty(s_scene);
+  cancel_anim_timer();
+  s_anim_timer = app_timer_register(ANIM_FRAME_MS, timer_cb, NULL);
+  APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_ANIM play reason=%s frame=%d", reason, s_frame);
+}
+
+static void away_freeze_cb(void *data) {
+  (void)data;
+  s_away_timer = NULL;
+  if (s_gaze_viewing || s_interact_active) return;
+  freeze_animation("gaze_away");
+}
+
+static void interact_end_cb(void *data) {
+  (void)data;
+  s_interact_timer = NULL;
+  s_interact_active = false;
+  if (s_gaze_viewing && s_anim_mode == ANIM_MODE_LOOKING &&
+      window_stack_get_top_window() == s_win) {
+    // Still looking at the watch: keep playing smoothly until wrist lowers
+    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_ANIM interact_end keep_viewing frame=%d", s_frame);
+    return;
+  }
+  freeze_animation("interact_end");
+}
+
+static void trigger_interact_window(const char *reason) {
+  if (s_anim_mode != ANIM_MODE_LOOKING) return;
+  cancel_away_timer();
+  cancel_interact_timer();
+  s_interact_active = true;
+  s_interact_timer = app_timer_register(INTERACT_WINDOW_MS, interact_end_cb, NULL);
+  if (window_stack_get_top_window() == s_win) {
+    start_anim_playing(reason);
+  }
+}
+
+static void on_gaze_enter(void) {
+  cancel_away_timer();
+  if (s_anim_mode == ANIM_MODE_LOOKING && window_stack_get_top_window() == s_win) {
+    start_anim_playing("gaze_view");
+  }
+}
+
+static void on_gaze_leave(void) {
+  // User actively lowered wrist away: drop any fallback interact window and freeze after ~1.5 s
+  cancel_interact_timer();
+  if (s_anim_playing && !s_away_timer) {
+    s_away_timer = app_timer_register(GAZE_AWAY_FREEZE_MS, away_freeze_cb, NULL);
+    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_ANIM away_pending ms=%d frame=%d",
+            GAZE_AWAY_FREEZE_MS, s_frame);
+  }
+}
+
+static void apply_anim_mode_policy(void) {
+  if (s_anim_mode == ANIM_MODE_OFF) {
+    freeze_animation("mode_off");
+    return;
+  }
+  if (s_gaze_viewing && window_stack_get_top_window() == s_win) {
+    start_anim_playing("mode_on");
   } else {
-    if (wake_burst) {
-      trigger_wrist_burst("wake");
-    } else {
-      APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_ANIM policy=wrist_idle rate=%ds frame=%d",
-              s_anim_rate, s_frame);
-    }
+    freeze_animation("mode_idle");
   }
 }
 
 static void minute_tick_cb(struct tm *tick_time, TimeUnits units_changed) {
   (void)tick_time; (void)units_changed;
+  // Redraws one static frame when frozen without starting any animation timer
   if (s_scene) layer_mark_dirty(s_scene);
   if (s_detail_layer && window_stack_get_top_window() == s_detail_win) {
     layer_mark_dirty(s_detail_layer);
@@ -2136,9 +2176,12 @@ static void minute_tick_cb(struct tm *tick_time, TimeUnits units_changed) {
 }
 
 static void on_app_focus(bool in_focus) {
-  if (in_focus && s_anim_trigger == ANIM_TRIG_WRIST && s_anim_rate > 0 &&
-      window_stack_get_top_window() == s_win) {
-    trigger_wrist_burst("focus");
+  if (!in_focus) {
+    freeze_animation("blur");
+    return;
+  }
+  if (s_anim_mode == ANIM_MODE_LOOKING && window_stack_get_top_window() == s_win) {
+    trigger_interact_window("focus");
   }
 }
 
@@ -2247,10 +2290,6 @@ static double vec_cos_angle(int32_t ax, int32_t ay, int32_t az,
 static void register_bezel_tap(uint64_t ts_ms, const char *src) {
   // A confirmed tap is not a wrist raise; clear any in-progress raise state.
   smart_raise_reset();
-  if (s_anim_trigger == ANIM_TRIG_WRIST && s_anim_rate > 0 &&
-      window_stack_get_top_window() == s_win) {
-    trigger_wrist_burst(src);
-  }
   if (toggle_in_cooldown(ts_ms)) return;
   s_last_toggle_ms = ts_ms;
   toggle_detail_page(src);
@@ -2582,13 +2621,14 @@ static void accel_data_handler(AccelData *data, uint32_t num_samples) {
   if (!data || num_samples == 0) return;
 
   uint64_t batch_end_ms = now_epoch_ms();
-  bool wrist_woke_in_batch = false;
 
   for (uint32_t i = 0; i < num_samples; i++) {
     if (data[i].did_vibrate) {
       // Ignore watch vibration so incoming notifications never false-trigger
       s_accel_has_prev = false;
       s_accel_has_prev2 = false;
+      s_gaze_view_cnt = 0;
+      s_gaze_away_cnt = 0;
       bezel_reset_state();
       smart_raise_reset();
       continue;
@@ -2603,16 +2643,22 @@ static void accel_data_handler(AccelData *data, uint32_t num_samples) {
                            ? data[i].timestamp
                            : ((batch_end_ms > offset_ms) ? (batch_end_ms - offset_ms) : batch_end_ms);
 
-    // Track wrist-raise orientation transition (tilted away -> facing viewer) for AnimTrigger
-    if (z >= WRIST_AWAY_Z_MIN) {
-      s_was_tilted_away = true;
-    } else if (s_was_tilted_away && z <= WRIST_VIEW_Z_MAX) {
-      s_was_tilted_away = false;
-      if (!wrist_woke_in_batch && s_anim_trigger == ANIM_TRIG_WRIST &&
-          s_anim_rate > 0 && window_stack_get_top_window() == s_win) {
-        wrist_woke_in_batch = true;
-        trigger_wrist_burst("wrist_tilt");
+    // Track viewing pose with hysteresis & 60 ms debounce for gaze-driven animation
+    if (z <= WRIST_VIEW_Z_MAX) {
+      s_gaze_away_cnt = 0;
+      if (!s_gaze_viewing && ++s_gaze_view_cnt >= GAZE_POSE_DEBOUNCE) {
+        s_gaze_viewing = true;
+        on_gaze_enter();
       }
+    } else if (z >= WRIST_AWAY_Z_MIN) {
+      s_gaze_view_cnt = 0;
+      if (s_gaze_viewing && ++s_gaze_away_cnt >= GAZE_POSE_DEBOUNCE) {
+        s_gaze_viewing = false;
+        on_gaze_leave();
+      }
+    } else {
+      s_gaze_view_cnt = 0;
+      s_gaze_away_cnt = 0;
     }
 
     if (s_accel_has_prev) {
@@ -2626,12 +2672,11 @@ static void accel_data_handler(AccelData *data, uint32_t num_samples) {
                        abs((int)z - (int)s_prev2_z))
                     : 0;
 
-      // Always-on 50 Hz bezel knock detector with waveform + gravity-angle discrimination
+      // Always-on 50 Hz bezel knock detector with waveform + +/-300 ms wrist-raise guardrail
       bool tap_confirmed = false;
       if (s_bezel_cand.active) {
         if (step_bezel_candidate(x, y, z, jerk, sample_ms)) {
           tap_confirmed = true;
-          wrist_woke_in_batch = true;
         }
       } else {
         int max_d1 = dx;
@@ -2645,23 +2690,12 @@ static void accel_data_handler(AccelData *data, uint32_t num_samples) {
         }
       }
 
-      // Optional Smart Raise Light (relative-rotation detector, never opens detail page)
+      // Optional Smart Raise Light (relative-rotation detector, never opens detail page);
+      // also counts as looking when lying down so animation wakes via 10 s window.
       if (!tap_confirmed && step_smart_raise_light(x, y, z, jerk, sample_ms)) {
-        if (!wrist_woke_in_batch && s_anim_trigger == ANIM_TRIG_WRIST &&
-            s_anim_rate > 0 && window_stack_get_top_window() == s_win &&
-            !s_burst_active) {
-          wrist_woke_in_batch = true;
-          trigger_wrist_burst("smart_raise");
+        if (s_anim_mode == ANIM_MODE_LOOKING && window_stack_get_top_window() == s_win) {
+          trigger_interact_window("smart_raise");
         }
-      }
-
-      // Gentle wrist motion also wakes wrist-raise animation mode (AnimTrigger)
-      if (!wrist_woke_in_batch &&
-          (jerk >= WRIST_MOTION_THRESH || jerk2 >= WRIST_MOTION_THRESH) &&
-          s_anim_trigger == ANIM_TRIG_WRIST && s_anim_rate > 0 &&
-          window_stack_get_top_window() == s_win && !s_burst_active) {
-        wrist_woke_in_batch = true;
-        trigger_wrist_burst("wrist_motion");
       }
     }
 
@@ -2718,15 +2752,11 @@ static void inbox(DictionaryIterator *it, void *ctx) {
     s_show_press = parse_tuple_int(t, 1) != 0;
     persist_write_int(PERSIST_PRESS, s_show_press ? 1 : 0);
   }
-  if ((t = dict_find(it, MESSAGE_KEY_AnimRate))) {
-    s_anim_rate = normalize_anim_rate(parse_tuple_int(t, 1));
-    persist_write_int(PERSIST_ANIM_RATE, s_anim_rate);
+  if ((t = dict_find(it, MESSAGE_KEY_AnimMode))) {
+    s_anim_mode = normalize_anim_mode(parse_tuple_int(t, ANIM_MODE_LOOKING));
+    persist_write_int(PERSIST_ANIM_MODE, s_anim_mode);
     anim_changed = true;
-  }
-  if ((t = dict_find(it, MESSAGE_KEY_AnimTrigger))) {
-    s_anim_trigger = normalize_anim_trigger(parse_tuple_int(t, ANIM_TRIG_ALWAYS));
-    persist_write_int(PERSIST_ANIM_TRIGGER, s_anim_trigger);
-    anim_changed = true;
+    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_CFG set anim_mode=%d", s_anim_mode);
   }
   if ((t = dict_find(it, MESSAGE_KEY_DataRefresh))) {
     s_data_refresh = normalize_data_refresh(parse_tuple_int(t, 30));
@@ -2769,10 +2799,15 @@ static void inbox(DictionaryIterator *it, void *ctx) {
     got_data = true;
   }
 #undef GETI
-  if (got_data) persist_write_data(PERSIST_DATA, &s_data, sizeof(s_data));
-  if (anim_changed) {
-    apply_anim_policy(false);
+  if (got_data) {
+    persist_write_data(PERSIST_DATA, &s_data, sizeof(s_data));
+    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_DATA rx playing=%d frame=%d wx=%d",
+            s_anim_playing ? 1 : 0, s_frame, (int)s_data.weather);
   }
+  if (anim_changed) {
+    apply_anim_mode_policy();
+  }
+  // When frozen, layer_mark_dirty repaints exactly one static frame without waking animation.
   if (s_scene) layer_mark_dirty(s_scene);
   if (s_detail_layer) layer_mark_dirty(s_detail_layer);
 }
@@ -2792,9 +2827,14 @@ static void main_win_load(Window *win) {
 
 static void main_win_appear(Window *win) {
   (void)win;
-  if (s_anim_trigger == ANIM_TRIG_WRIST && s_anim_rate > 0) {
-    trigger_wrist_burst("appear");
+  if (s_anim_mode == ANIM_MODE_LOOKING) {
+    trigger_interact_window("appear");
   }
+}
+
+static void main_win_disappear(Window *win) {
+  (void)win;
+  freeze_animation("disappear");
 }
 
 static void detail_win_load(Window *win) {
@@ -2810,11 +2850,15 @@ static void init(void) {
   if (persist_exists(PERSIST_DATA)) persist_read_data(PERSIST_DATA, &s_data, sizeof(s_data));
   if (persist_exists(PERSIST_INVERT)) s_invert = persist_read_int(PERSIST_INVERT) != 0;
   if (persist_exists(PERSIST_PRESS)) s_show_press = persist_read_int(PERSIST_PRESS) != 0;
-  if (persist_exists(PERSIST_ANIM_RATE)) {
-    s_anim_rate = normalize_anim_rate(persist_read_int(PERSIST_ANIM_RATE));
-  }
-  if (persist_exists(PERSIST_ANIM_TRIGGER)) {
-    s_anim_trigger = normalize_anim_trigger(persist_read_int(PERSIST_ANIM_TRIGGER));
+  if (persist_exists(PERSIST_ANIM_MODE)) {
+    s_anim_mode = normalize_anim_mode(persist_read_int(PERSIST_ANIM_MODE));
+  } else if (persist_exists(PERSIST_ANIM_RATE)) {
+    // One-time migration from legacy AnimRate: Off (0) -> Off, any other rate -> While looking
+    int old_rate = persist_read_int(PERSIST_ANIM_RATE);
+    s_anim_mode = (old_rate == 0) ? ANIM_MODE_OFF : ANIM_MODE_LOOKING;
+    persist_write_int(PERSIST_ANIM_MODE, s_anim_mode);
+  } else {
+    s_anim_mode = ANIM_MODE_LOOKING;
   }
   if (persist_exists(PERSIST_DATA_REFRESH)) {
     s_data_refresh = normalize_data_refresh(persist_read_int(PERSIST_DATA_REFRESH));
@@ -2822,13 +2866,14 @@ static void init(void) {
   if (persist_exists(PERSIST_SMART_LIGHT)) {
     s_smart_light = persist_read_int(PERSIST_SMART_LIGHT) != 0;
   }
-  APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_CFG init smart_light=%d anim_rate=%d anim_trig=%d",
-          s_smart_light ? 1 : 0, s_anim_rate, s_anim_trigger);
+  APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_CFG init smart_light=%d anim_mode=%d",
+          s_smart_light ? 1 : 0, s_anim_mode);
 
   s_win = window_create();
   window_set_window_handlers(s_win, (WindowHandlers){
     .load = main_win_load,
     .appear = main_win_appear,
+    .disappear = main_win_disappear,
     .unload = NULL,
   });
 
@@ -2846,7 +2891,7 @@ static void init(void) {
 
   tick_timer_service_subscribe(MINUTE_UNIT, minute_tick_cb);
 
-  // Always-on 50 Hz bezel-tap detector + wrist-raise animation & Smart Raise Light feed
+  // Always-on 50 Hz bezel-tap detector + gaze-driven animation & Smart Raise Light feed
   bezel_reset_state();
   smart_raise_reset();
   accel_service_set_sampling_rate(ACCEL_SAMPLING_50HZ);
@@ -2855,11 +2900,6 @@ static void init(void) {
   app_focus_service_subscribe_handlers((AppFocusHandlers){
     .did_focus = on_app_focus,
   });
-
-  // Start timer policy (in wrist mode, main_win_appear already triggers the initial 10s burst)
-  if (s_anim_trigger == ANIM_TRIG_ALWAYS) {
-    apply_anim_policy(false);
-  }
 }
 
 static void deinit(void) {

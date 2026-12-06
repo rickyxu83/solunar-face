@@ -47,7 +47,29 @@ function normalizeWeatherSource(v) {
   return (v === 'openmeteo') ? 'openmeteo' : DEFAULT_WEATHER_SOURCE;
 }
 
+function normalizeAnimMode(v) {
+  return (v === '0' || v === 0 || v === false) ? '0' : '1';
+}
+
+function migrateLegacyClaySettings() {
+  try {
+    var raw = localStorage.getItem('clay-settings');
+    if (!raw) return;
+    var parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return;
+    if (parsed.AnimMode === undefined && parsed.AnimRate !== undefined) {
+      parsed.AnimMode = (parsed.AnimRate === '0' || parsed.AnimRate === 0) ? '0' : '1';
+      delete parsed.AnimRate;
+      delete parsed.AnimTrigger;
+      localStorage.setItem('clay-settings', JSON.stringify(parsed));
+    }
+  } catch (e) {
+    // ignore storage errors
+  }
+}
+
 function loadSavedSettings() {
+  migrateLegacyClaySettings();
   var out = {
     refreshMin: DEFAULT_REFRESH_MIN,
     weatherSource: DEFAULT_WEATHER_SOURCE
@@ -116,26 +138,13 @@ var clayConfig = [
       },
       {
         type: 'select',
-        messageKey: 'AnimRate',
-        label: '动画帧率 / Animation rate',
-        description: '控制海湾动画刷新频率；选「关闭」时为静态画面，仅分钟跳字刷新。 / Controls scene animation interval; Off keeps a static scene updated each minute.',
+        messageKey: 'AnimMode',
+        label: '动画 / Animation',
+        description: '「仅看表时」在抬腕看表或交互时播放动画，放下手腕后自动静止省电；数据刷新不受影响。 / While looking plays animation only while viewing or interacting with the watch and freezes when lowered to save battery; data refreshes continue normally.',
         defaultValue: '1',
         options: [
-          { label: '每秒（默认） / 1s (Default)', value: '1' },
-          { label: '每 5 秒 / Every 5s', value: '5' },
-          { label: '每 30 秒 / Every 30s', value: '30' },
-          { label: '关闭（静态） / Off (Static)', value: '0' }
-        ]
-      },
-      {
-        type: 'select',
-        messageKey: 'AnimTrigger',
-        label: '动画触发 / Animation trigger',
-        description: '「仅抬腕时」平时静态，检测到抬腕、敲击或唤醒表盘后按帧率动 10 秒；当动画帧率为「关闭」时本项不起作用。 / Wrist Raise stays static at rest and animates for 10s on wrist raise, tap or wake. Has no effect when Animation rate is Off.',
-        defaultValue: '0',
-        options: [
-          { label: '一直（默认） / Always (Default)', value: '0' },
-          { label: '仅抬腕时（10 秒） / Wrist raise (10s)', value: '1' }
+          { label: '仅看表时（默认） / While looking (Default)', value: '1' },
+          { label: '关闭 / Off', value: '0' }
         ]
       },
       {
@@ -169,6 +178,7 @@ var clayConfig = [
   }
 ];
 
+migrateLegacyClaySettings();
 var clay = new Clay(clayConfig);
 
 /* ---------------------------------------------------- Weather Mapping --- */
