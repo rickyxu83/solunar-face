@@ -46,19 +46,36 @@ typedef struct {
   int32_t weather_valid;
 } SolData;
 
-#define PERSIST_INVERT   1
-#define PERSIST_PRESS    2
-#define PERSIST_DATA     3
+#define PERSIST_INVERT        1
+#define PERSIST_PRESS         2
+#define PERSIST_DATA          3
+#define PERSIST_ANIM_RATE     4
+#define PERSIST_ANIM_TRIGGER  5
+#define PERSIST_DATA_REFRESH  6
+
+enum {
+  ANIM_TRIG_ALWAYS = 0,
+  ANIM_TRIG_WRIST  = 1
+};
+
+#define WRIST_BURST_MS 10000
 
 static SolData s_data;
 static bool s_invert = false;
 static bool s_show_press = true;
+static int s_anim_rate = 1;                    // 1 (default), 5, 30, 0 (off)
+static int s_anim_trigger = ANIM_TRIG_ALWAYS;  // 0 always (default), 1 wrist-raise 10s
+static int s_data_refresh = 30;                // 15, 30 (default), 60 minutes
 
 static Window *s_win;
 static Window *s_detail_win;
 static Layer *s_scene;
 static Layer *s_detail_layer;
 static int s_frame = 0;
+
+static AppTimer *s_anim_timer = NULL;
+static AppTimer *s_burst_timer = NULL;
+static bool s_burst_active = false;
 
 /* ---------------------------------------------------------- layout consts */
 
@@ -1437,32 +1454,190 @@ static void detail_update(Layer *layer, GContext *ctx) {
 
 /* ------------------------------------------------------------ input/timers */
 
+static int normalize_anim_rate(int v) {
+  if (v == 0 || v == 1 || v == 5 || v == 30) return v;
+  return 1;
+}
+
+static int normalize_anim_trigger(int v) {
+  return (v == ANIM_TRIG_WRIST) ? ANIM_TRIG_WRIST : ANIM_TRIG_ALWAYS;
+}
+
+static int normalize_data_refresh(int v) {
+  if (v == 15 || v == 30 || v == 60) return v;
+  return 30;
+}
+
+static int anim_interval_ms(void) {
+  if (s_anim_rate == 1) return 1000;
+  if (s_anim_rate == 5) return 5000;
+  if (s_anim_rate == 30) return 30000;
+  return 0;
+}
+
+static void stop_anim_timers(void) {
+  if (s_anim_timer) {
+    app_timer_cancel(s_anim_timer);
+    s_anim_timer = NULL;
+  }
+  if (s_burst_timer) {
+    app_timer_cancel(s_burst_timer);
+    s_burst_timer = NULL;
+  }
+}
+
+static void timer_cb(void *data) {
+  (void)data;
+  s_anim_timer = NULL;
+  if (s_anim_rate == 0) return;
+  if (s_anim_trigger == ANIM_TRIG_WRIST && !s_burst_active) return;
+
+  s_frame++;
+  if (s_scene) layer_mark_dirty(s_scene);
+  if (s_anim_trigger == ANIM_TRIG_WRIST) {
+    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_ANIM burst_tick frame=%d", s_frame);
+  }
+
+  int ms = anim_interval_ms();
+  if (ms > 0) {
+    s_anim_timer = app_timer_register((uint32_t)ms, timer_cb, NULL);
+  }
+}
+
+static void burst_end_cb(void *data) {
+  (void)data;
+  s_burst_timer = NULL;
+  s_burst_active = false;
+  if (s_anim_timer) {
+    app_timer_cancel(s_anim_timer);
+    s_anim_timer = NULL;
+  }
+  if (s_scene) layer_mark_dirty(s_scene);
+  APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_ANIM burst_end static frame=%d", s_frame);
+}
+
+static void trigger_wrist_burst(const char *reason) {
+  if (s_anim_rate == 0 || s_anim_trigger != ANIM_TRIG_WRIST) return;
+  int ms = anim_interval_ms();
+  if (ms <= 0) return;
+
+  bool was_active = s_burst_active;
+  s_burst_active = true;
+
+  if (s_burst_timer) {
+    app_timer_cancel(s_burst_timer);
+    s_burst_timer = NULL;
+  }
+  s_burst_timer = app_timer_register(WRIST_BURST_MS, burst_end_cb, NULL);
+
+  s_frame++;
+  if (s_scene) layer_mark_dirty(s_scene);
+
+  if (s_anim_timer) {
+    app_timer_cancel(s_anim_timer);
+    s_anim_timer = NULL;
+  }
+  s_anim_timer = app_timer_register((uint32_t)ms, timer_cb, NULL);
+
+  APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_ANIM burst_start reason=%s was=%d rate=%ds frame=%d",
+          reason, was_active ? 1 : 0, s_anim_rate, s_frame);
+}
+
+static void apply_anim_policy(bool wake_burst) {
+  stop_anim_timers();
+  s_burst_active = false;
+  int ms = anim_interval_ms();
+  if (ms <= 0) {
+    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_ANIM policy=off frame=%d", s_frame);
+    return;
+  }
+  if (s_anim_trigger == ANIM_TRIG_ALWAYS) {
+    s_anim_timer = app_timer_register((uint32_t)ms, timer_cb, NULL);
+  } else {
+    if (wake_burst) {
+      trigger_wrist_burst("wake");
+    } else {
+      APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_ANIM policy=wrist_idle rate=%ds frame=%d",
+              s_anim_rate, s_frame);
+    }
+  }
+}
+
+static void minute_tick_cb(struct tm *tick_time, TimeUnits units_changed) {
+  (void)tick_time; (void)units_changed;
+  if (s_scene) layer_mark_dirty(s_scene);
+  if (s_detail_layer && window_stack_get_top_window() == s_detail_win) {
+    layer_mark_dirty(s_detail_layer);
+  }
+}
+
+static void on_app_focus(bool in_focus) {
+  if (in_focus && s_anim_trigger == ANIM_TRIG_WRIST && s_anim_rate > 0 &&
+      window_stack_get_top_window() == s_win) {
+    trigger_wrist_burst("focus");
+  }
+}
+
 static void tap_toggle(AccelAxisType axis, int32_t dir) {
   (void)axis; (void)dir;
-  if (window_stack_get_top_window() == s_detail_win) window_stack_pop(true);
-  else window_stack_push(s_detail_win, true);
+  if (window_stack_get_top_window() == s_detail_win) {
+    window_stack_pop(true);
+    return;
+  }
+  if (s_anim_trigger == ANIM_TRIG_WRIST && s_anim_rate > 0 && !s_burst_active) {
+    // First flick/tap in wrist-raise mode starts a 10s animation burst on the watchface.
+    // A second tap while animating still opens the detail page.
+    trigger_wrist_burst("tap");
+    return;
+  }
+  window_stack_push(s_detail_win, true);
 }
 
 static void main_click_provider(void *ctx) { (void)ctx; }
 
-static void timer_cb(void *data) {
-  s_frame++;
-  layer_mark_dirty(s_scene);
-  app_timer_register(1000, timer_cb, NULL);
-}
-
 /* ------------------------------------------------------------ messaging */
 
+static int parse_tuple_int(const Tuple *t, int fallback) {
+  if (!t) return fallback;
+  if (t->type == TUPLE_CSTRING && t->length > 0) {
+    const char *s = t->value->cstring;
+    if (s[0] == '\0') return fallback;
+    if (strcmp(s, "true") == 0) return 1;
+    if (strcmp(s, "false") == 0) return 0;
+    return atoi(s);
+  }
+  if (t->type == TUPLE_INT || t->type == TUPLE_UINT) {
+    return (int)t->value->int32;
+  }
+  return fallback;
+}
+
 static void inbox(DictionaryIterator *it, void *ctx) {
+  (void)ctx;
   bool got_data = false;
+  bool anim_changed = false;
   Tuple *t;
   if ((t = dict_find(it, MESSAGE_KEY_Invert))) {
-    s_invert = t->value->int32 != 0;
+    s_invert = parse_tuple_int(t, 0) != 0;
     persist_write_int(PERSIST_INVERT, s_invert ? 1 : 0);
   }
   if ((t = dict_find(it, MESSAGE_KEY_PressureShow))) {
-    s_show_press = t->value->int32 != 0;
+    s_show_press = parse_tuple_int(t, 1) != 0;
     persist_write_int(PERSIST_PRESS, s_show_press ? 1 : 0);
+  }
+  if ((t = dict_find(it, MESSAGE_KEY_AnimRate))) {
+    s_anim_rate = normalize_anim_rate(parse_tuple_int(t, 1));
+    persist_write_int(PERSIST_ANIM_RATE, s_anim_rate);
+    anim_changed = true;
+  }
+  if ((t = dict_find(it, MESSAGE_KEY_AnimTrigger))) {
+    s_anim_trigger = normalize_anim_trigger(parse_tuple_int(t, ANIM_TRIG_ALWAYS));
+    persist_write_int(PERSIST_ANIM_TRIGGER, s_anim_trigger);
+    anim_changed = true;
+  }
+  if ((t = dict_find(it, MESSAGE_KEY_DataRefresh))) {
+    s_data_refresh = normalize_data_refresh(parse_tuple_int(t, 30));
+    persist_write_int(PERSIST_DATA_REFRESH, s_data_refresh);
   }
 #define GETI(key, field) \
   if ((t = dict_find(it, key))) { s_data.field = t->value->int32; got_data = true; }
@@ -1492,7 +1667,8 @@ static void inbox(DictionaryIterator *it, void *ctx) {
   GETI(MESSAGE_KEY_WeatherValid, weather_valid)
 #undef GETI
   if (got_data) persist_write_data(PERSIST_DATA, &s_data, sizeof(s_data));
-  layer_mark_dirty(s_scene);
+  if (anim_changed) apply_anim_policy(false);
+  if (s_scene) layer_mark_dirty(s_scene);
   if (s_detail_layer) layer_mark_dirty(s_detail_layer);
 }
 
@@ -1509,6 +1685,13 @@ static void main_win_load(Window *win) {
   layer_add_child(root, s_scene);
 }
 
+static void main_win_appear(Window *win) {
+  (void)win;
+  if (s_anim_trigger == ANIM_TRIG_WRIST && s_anim_rate > 0) {
+    trigger_wrist_burst("appear");
+  }
+}
+
 static void detail_win_load(Window *win) {
   Layer *root = window_get_root_layer(win);
   GRect b = layer_get_bounds(root);
@@ -1522,11 +1705,21 @@ static void init(void) {
   if (persist_exists(PERSIST_DATA)) persist_read_data(PERSIST_DATA, &s_data, sizeof(s_data));
   if (persist_exists(PERSIST_INVERT)) s_invert = persist_read_int(PERSIST_INVERT) != 0;
   if (persist_exists(PERSIST_PRESS)) s_show_press = persist_read_int(PERSIST_PRESS) != 0;
+  if (persist_exists(PERSIST_ANIM_RATE)) {
+    s_anim_rate = normalize_anim_rate(persist_read_int(PERSIST_ANIM_RATE));
+  }
+  if (persist_exists(PERSIST_ANIM_TRIGGER)) {
+    s_anim_trigger = normalize_anim_trigger(persist_read_int(PERSIST_ANIM_TRIGGER));
+  }
+  if (persist_exists(PERSIST_DATA_REFRESH)) {
+    s_data_refresh = normalize_data_refresh(persist_read_int(PERSIST_DATA_REFRESH));
+  }
 
   s_win = window_create();
   window_set_click_config_provider(s_win, main_click_provider);
   window_set_window_handlers(s_win, (WindowHandlers){
     .load = main_win_load,
+    .appear = main_win_appear,
     .unload = NULL,
   });
 
@@ -1543,13 +1736,23 @@ static void init(void) {
   app_message_register_inbox_dropped(in_drop);
   app_message_open(256, 128);
 
+  tick_timer_service_subscribe(MINUTE_UNIT, minute_tick_cb);
   accel_tap_service_subscribe(tap_toggle);
+  app_focus_service_subscribe_handlers((AppFocusHandlers){
+    .did_focus = on_app_focus,
+  });
 
-  app_timer_register(1000, timer_cb, NULL);
+  // Start timer policy (in wrist mode, main_win_appear already triggers the initial 10s burst)
+  if (s_anim_trigger == ANIM_TRIG_ALWAYS) {
+    apply_anim_policy(false);
+  }
 }
 
 static void deinit(void) {
+  stop_anim_timers();
+  app_focus_service_unsubscribe();
   accel_tap_service_unsubscribe();
+  tick_timer_service_unsubscribe();
   layer_destroy(s_scene);
   layer_destroy(s_detail_layer);
   window_destroy(s_win);

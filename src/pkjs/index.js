@@ -14,7 +14,30 @@
 var Clay = require('@rebble/clay');
 var sol = require('./solunar');
 
-var REFRESH_MS = 30 * 60 * 1000;
+var DEFAULT_REFRESH_MIN = 30;
+var refreshTimer = null;
+var currentRefreshMin = DEFAULT_REFRESH_MIN;
+
+function normalizeRefreshMin(v) {
+  var n = parseInt(v, 10);
+  if (n === 15 || n === 30 || n === 60) return n;
+  return DEFAULT_REFRESH_MIN;
+}
+
+function loadSavedRefreshMin() {
+  try {
+    var raw = localStorage.getItem('clay-settings');
+    if (raw) {
+      var parsed = JSON.parse(raw);
+      if (parsed && parsed.DataRefresh !== undefined) {
+        return normalizeRefreshMin(parsed.DataRefresh);
+      }
+    }
+  } catch (e) {
+    // ignore storage errors
+  }
+  return DEFAULT_REFRESH_MIN;
+}
 
 /* ------------------------------------------------------------------ Clay --- */
 
@@ -26,6 +49,10 @@ var clayConfig = [
   {
     type: 'section',
     items: [
+      {
+        type: 'heading',
+        defaultValue: '显示 / Display'
+      },
       {
         type: 'toggle',
         messageKey: 'Invert',
@@ -39,6 +66,51 @@ var clayConfig = [
         label: '气压显示 / Show pressure',
         description: '在详情页显示气压与近 3 小时趋势（获取失败时自动隐藏）。 / Show barometric pressure and 3h trend on the detail page (hidden automatically when fetch fails).',
         defaultValue: true
+      }
+    ]
+  },
+  {
+    type: 'section',
+    items: [
+      {
+        type: 'heading',
+        defaultValue: '省电与刷新 / Power & Refresh'
+      },
+      {
+        type: 'select',
+        messageKey: 'AnimRate',
+        label: '动画帧率 / Animation rate',
+        description: '控制海湾动画刷新频率；选「关闭」时为静态画面，仅分钟跳字刷新。 / Controls scene animation interval; Off keeps a static scene updated each minute.',
+        defaultValue: '1',
+        options: [
+          { label: '每秒（默认） / 1s (Default)', value: '1' },
+          { label: '每 5 秒 / Every 5s', value: '5' },
+          { label: '每 30 秒 / Every 30s', value: '30' },
+          { label: '关闭（静态） / Off (Static)', value: '0' }
+        ]
+      },
+      {
+        type: 'select',
+        messageKey: 'AnimTrigger',
+        label: '动画触发 / Animation trigger',
+        description: '「仅抬腕时」平时静态，检测到抬腕/甩腕或唤醒表盘后按帧率动 10 秒；当动画帧率为「关闭」时本项不起作用。 / Wrist Raise stays static at rest and animates for 10s on flick/tap or wake. Has no effect when Animation rate is Off.',
+        defaultValue: '0',
+        options: [
+          { label: '一直（默认） / Always (Default)', value: '0' },
+          { label: '仅抬腕时（10 秒） / Wrist raise (10s)', value: '1' }
+        ]
+      },
+      {
+        type: 'select',
+        messageKey: 'DataRefresh',
+        label: '数据刷新间隔 / Data refresh',
+        description: '天气、气压与鱼讯数据的重算与拉取周期。 / How often weather, pressure and solunar data refresh.',
+        defaultValue: '30',
+        options: [
+          { label: '每 15 分钟 / Every 15 min', value: '15' },
+          { label: '每 30 分钟（默认） / Every 30 min (Default)', value: '30' },
+          { label: '每 60 分钟 / Every 60 min', value: '60' }
+        ]
       }
     ]
   },
@@ -155,7 +227,33 @@ function refresh() {
   }, { timeout: 15000, maximumAge: 600000 });
 }
 
+function scheduleRefresh(mins) {
+  var nextMin = normalizeRefreshMin(mins);
+  currentRefreshMin = nextMin;
+  if (refreshTimer) {
+    clearInterval(refreshTimer);
+    refreshTimer = null;
+  }
+  refreshTimer = setInterval(refresh, nextMin * 60 * 1000);
+  console.log('Solunar refresh interval set to ' + nextMin + ' min');
+}
+
+Pebble.addEventListener('webviewclosed', function(e) {
+  if (!e || !e.response) return;
+  try {
+    var settings = clay.getSettings(e.response, false);
+    if (settings && settings.DataRefresh && settings.DataRefresh.value !== undefined) {
+      var nextMin = normalizeRefreshMin(settings.DataRefresh.value);
+      if (nextMin !== currentRefreshMin) {
+        scheduleRefresh(nextMin);
+      }
+    }
+  } catch (err) {
+    console.log('Solunar DataRefresh parse skipped: ' + err);
+  }
+});
+
 Pebble.addEventListener('ready', function() {
   refresh();
-  setInterval(refresh, REFRESH_MS);
+  scheduleRefresh(loadSavedRefreshMin());
 });
