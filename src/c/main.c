@@ -21,6 +21,7 @@
 
 #include <pebble.h>
 #include <math.h>
+#include <stddef.h>
 #include <string.h>
 #include "lang_i18n.h"
 
@@ -131,8 +132,9 @@ enum {
 // Path B (secondary, lying down; disabled in Conservative tier):
 //   relative rotation vs a still-window-refreshed baseline (8 samples, L1 drift <= 40 mg,
 //   outside viewing pose only) that freezes on rotation start, then 3-stage confirmation:
-//   (1) >= 24/22 deg within 2 s, (2) wait for motion end (continuous >=250 ms quiet + <5 deg drift,
-//   max 600 ms else veto & re-anchor), (3) 0.40 s confirm window: RMS >= 25 mg & no 160 ms dead-still (<10 mg).
+//   (1) >= 24/22 deg within 2 s, (2) wait for motion end (continuous >=250 ms quiet, max 600 ms
+//   else veto & re-anchor; v0.1.23 removed Stage 2 drift cap), (3) 0.40 s confirm window:
+//   RMS >= 25 mg & no 160 ms dead-still (<10 mg).
 // Deep-sleep pause: while Pebble Health reports HealthActivityRestfulSleep, accel sampling
 //   is fully unsubscribed; restored cleanly on wake.
 // Calls light_enable_interaction() only; NEVER calls light_enable(false).
@@ -220,7 +222,14 @@ static uint32_t wr_cooldown_ms(void) {
   return v[s_raise_sens];
 }
 
-// ---- v0.1.18 Smart Raise Light diagnostics (verbatim port of Suunto v0.9.28) ----
+// ---- v0.1.18 Smart Raise Light diagnostics (+ v0.1.23 trigger/veto vector capture) ----
+enum {
+  DIAG_VETO_NONE    = 0,
+  DIAG_VETO_DEAD    = 1,  // Stage 3 160 ms dead-still slice (< 10 mg)
+  DIAG_VETO_TIMEOUT = 2,  // Stage 2 600 ms motion-end timeout
+  DIAG_VETO_LOW_RMS = 3   // Stage 3 whole-window RMS < 25 mg
+};
+
 typedef struct {
   uint32_t magic;
   int32_t today_a;        // today's lights via Path A
@@ -235,7 +244,21 @@ typedef struct {
   uint8_t ev_sens[8];     // sensitivity tier at the time
   uint8_t ev_head;        // next write index
   uint8_t ev_n;           // valid entries (<=8)
+  uint8_t _pad_v1[2];     // matches v0.1.18..v0.1.22 trailing padding (v1 size = 84 bytes)
+  // v0.1.23 appended vector capture fields (backward-compatible with v1 blob):
+  uint8_t last_trig_valid;  // 0=none, 1=valid
+  uint8_t last_trig_path;   // 0=A, 1=B
+  int16_t last_trig_x;
+  int16_t last_trig_y;
+  int16_t last_trig_z;
+  uint8_t last_veto_reason; // DIAG_VETO_*
+  uint8_t _pad_v2;
+  int16_t last_veto_x;
+  int16_t last_veto_y;
+  int16_t last_veto_z;
 } DiagState;
+
+#define DIAG_V1_SIZE offsetof(DiagState, last_trig_valid)
 
 static DiagState s_diag;
 static bool s_diag_in_sleep = false;
@@ -252,15 +275,28 @@ static void diag_clear(void) {
 }
 
 static void diag_load(void) {
-  if (persist_read_data(PERSIST_DIAG, &s_diag, sizeof(s_diag)) != (int)sizeof(s_diag) ||
-      s_diag.magic != DIAG_MAGIC) {
-    memset(&s_diag, 0, sizeof(s_diag));
-    s_diag.magic = DIAG_MAGIC;
+  memset(&s_diag, 0, sizeof(s_diag));
+  int n = persist_read_data(PERSIST_DIAG, &s_diag, sizeof(s_diag));
+  if (n == (int)sizeof(s_diag) && s_diag.magic == DIAG_MAGIC) {
+    return;
   }
+  if (n >= (int)DIAG_V1_SIZE && n < (int)sizeof(s_diag) && s_diag.magic == DIAG_MAGIC) {
+    // Seamless upgrade from v0.1.18..v0.1.22 DiagState blob: preserve all existing counters/ring
+    s_diag.last_trig_valid = 0;
+    s_diag.last_trig_path = 0;
+    s_diag.last_trig_x = 0; s_diag.last_trig_y = 0; s_diag.last_trig_z = 0;
+    s_diag.last_veto_reason = DIAG_VETO_NONE;
+    s_diag.last_veto_x = 0; s_diag.last_veto_y = 0; s_diag.last_veto_z = 0;
+    diag_save();
+    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_DIAG migrated_v1 bytes=%d->%d", n, (int)sizeof(s_diag));
+    return;
+  }
+  memset(&s_diag, 0, sizeof(s_diag));
+  s_diag.magic = DIAG_MAGIC;
 }
 
 // Called ONLY where light_enable_interaction() actually fires. path: 0=A, 1=B.
-static void diag_record_light(int path) {
+static void diag_record_light(int path, int16_t x, int16_t y, int16_t z) {
   time_t now = time(NULL);
   int32_t day = (int32_t)(now / 86400);
   if (day != s_diag.today_day) {
@@ -276,11 +312,24 @@ static void diag_record_light(int path) {
   s_diag.ev_sens[i] = (uint8_t)s_raise_sens;
   s_diag.ev_head = (uint8_t)((i + 1) % 8);
   if (s_diag.ev_n < 8) s_diag.ev_n++;
+  s_diag.last_trig_valid = 1;
+  s_diag.last_trig_path = (uint8_t)path;
+  s_diag.last_trig_x = x;
+  s_diag.last_trig_y = y;
+  s_diag.last_trig_z = z;
+  diag_save();
+}
+
+static void diag_record_b_veto(uint8_t reason, int16_t x, int16_t y, int16_t z) {
+  s_diag.last_veto_reason = reason;
+  s_diag.last_veto_x = x;
+  s_diag.last_veto_y = y;
+  s_diag.last_veto_z = z;
   diag_save();
 }
 
 // Reply to a diagnostics request from the settings page: counters + pause
-// window + last-8 ring (events as one cstring "MM-DD HH:mm:ss,path,sens;...").
+// window + last-8 ring + last trigger/veto vectors.
 static void send_diag(void) {
   time_t now = time(NULL);
   int32_t day = (int32_t)(now / 86400);
@@ -298,9 +347,26 @@ static void send_diag(void) {
                     tmv->tm_mon + 1, tmv->tm_mday, tmv->tm_hour, tmv->tm_min, tmv->tm_sec,
                     (int)s_diag.ev_path[idx], (int)s_diag.ev_sens[idx]);
   }
+  char trig_s[32];
+  if (s_diag.last_trig_valid) {
+    snprintf(trig_s, sizeof(trig_s), "%d,%d,%d,%d",
+             (int)s_diag.last_trig_path,
+             (int)s_diag.last_trig_x, (int)s_diag.last_trig_y, (int)s_diag.last_trig_z);
+  } else {
+    trig_s[0] = '\0';
+  }
+  char veto_s[32];
+  if (s_diag.last_veto_reason != DIAG_VETO_NONE) {
+    snprintf(veto_s, sizeof(veto_s), "%d,%d,%d,%d",
+             (int)s_diag.last_veto_reason,
+             (int)s_diag.last_veto_x, (int)s_diag.last_veto_y, (int)s_diag.last_veto_z);
+  } else {
+    veto_s[0] = '\0';
+  }
   APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_DIAG send a=%d b=%d sleep=%d p0=%lu p1=%lu n=%d ev=%s",
           (int)ta, (int)tb, (int)s_diag.sleep_last,
           (unsigned long)s_diag.pause_start, (unsigned long)s_diag.pause_end, n, ev);
+  APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_DIAG vec trig=%s veto=%s", trig_s, veto_s);
   DictionaryIterator *iter;
   if (app_message_outbox_begin(&iter) == APP_MSG_OK) {
     dict_write_int32(iter, MESSAGE_KEY_DiagTodayA, ta);
@@ -309,6 +375,8 @@ static void send_diag(void) {
     dict_write_uint32(iter, MESSAGE_KEY_DiagPauseStart, s_diag.pause_start);
     dict_write_uint32(iter, MESSAGE_KEY_DiagPauseEnd, s_diag.pause_end);
     dict_write_cstring(iter, MESSAGE_KEY_DiagEvents, ev);
+    dict_write_cstring(iter, MESSAGE_KEY_DiagLastTrig, trig_s);
+    dict_write_cstring(iter, MESSAGE_KEY_DiagLastVeto, veto_s);
     app_message_outbox_send();
   }
 }
@@ -404,7 +472,6 @@ static int s_rb_stage = RB_STAGE_IDLE;
 static uint64_t s_rb_start_ms = 0;
 static int s_rb_wait_n = 0;
 static int s_rb_wait_quiet = 0;
-static int16_t s_rb_qx = 0, s_rb_qy = 0, s_rb_qz = 0;   // Stage 2 quiet-window anchor
 static uint64_t s_rb_motion_end_ms = 0;
 static int32_t s_rb_conf_d2[WRB_CONFIRM_SAMPLES];
 static int s_rb_conf_n = 0;
@@ -2605,7 +2672,6 @@ static void rb_reset_confirm(void) {
   s_rb_stage = RB_STAGE_IDLE;
   s_rb_wait_n = 0;
   s_rb_wait_quiet = 0;
-  s_rb_qx = 0; s_rb_qy = 0; s_rb_qz = 0;
   s_rb_motion_end_ms = 0;
   s_rb_conf_n = 0;
   s_rb_conf_sumsq = 0;
@@ -2711,7 +2777,8 @@ static void register_bezel_tap(uint64_t ts_ms, uint64_t onset_ms, const char *sr
 // Enforces global cross-A/B cooldown (s_last_light_ms / wr_cooldown_ms()),
 // consumes the competing path's in-flight state for the same raise so one
 // gesture never logs A->B or B->B duplicates, and executes light + diag once.
-static bool try_fire_smart_light(int path, uint64_t sample64, int16_t z, int meta) {
+static bool try_fire_smart_light(int path, uint64_t sample64,
+                                 int16_t x, int16_t y, int16_t z, int meta) {
   if (!smart_light_can_fire(sample64)) {
     APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_LIGHT cooldown_skip path=%c sens=%d",
             path == 0 ? 'A' : 'B', s_raise_sens);
@@ -2725,7 +2792,7 @@ static bool try_fire_smart_light(int path, uint64_t sample64, int16_t z, int met
   s_rb_still = 0;
   s_rb_valid = false;
 
-  diag_record_light(path);
+  diag_record_light(path, x, y, z);
   light_enable_interaction();
   if (path == 0) {
     APP_LOG(APP_LOG_LEVEL_INFO,
@@ -2779,7 +2846,7 @@ static int step_smart_raise_light(int16_t x, int16_t y, int16_t z,
         uint64_t hold_ms = (sample64 >= s_pa_anchor_ms) ? (sample64 - s_pa_anchor_ms) : 0;
         s_pa_armed = false;
         s_pa_settle = 0;
-        if (try_fire_smart_light(0, sample64, z, (int)(pa_cos * 1000.0))) {
+        if (try_fire_smart_light(0, sample64, x, y, z, (int)(pa_cos * 1000.0))) {
           lit_path = 1;
           APP_LOG(APP_LOG_LEVEL_INFO,
                   "SOLUNAR_LIGHT path_a_hold_delay ms=%lu samples=%d",
@@ -2845,22 +2912,13 @@ static int step_smart_raise_light(int16_t x, int16_t y, int16_t z,
     } else {
       s_rb_wait_n++;
       if (wj <= WRB_MOTION_END_JERK_MG) {
-        if (s_rb_wait_quiet == 0) {
-          s_rb_qx = x; s_rb_qy = y; s_rb_qz = z;
-          s_rb_wait_quiet = 1;
-        } else if (vec_cos_angle(s_rb_qx, s_rb_qy, s_rb_qz, x, y, z) >= WRA_HOLD_DRIFT_COS) {
-          s_rb_wait_quiet++;
-        } else {
-          // Still sweeping >= 5 deg across the quiet window: motion has NOT ended yet
-          s_rb_qx = x; s_rb_qy = y; s_rb_qz = z;
-          s_rb_wait_quiet = 1;
-        }
+        s_rb_wait_quiet++;
       } else {
         s_rb_wait_quiet = 0;
       }
 
       if (s_rb_wait_quiet >= WRB_MOTION_END_QUIET) {
-        // Stage 2 done (continuous >=250 ms quiet + <5 deg drift) -> Stage 3: fresh 0.40 s confirm window
+        // Stage 2 done (continuous >=250 ms quiet; v0.1.23 removed drift cap) -> Stage 3
         s_rb_stage = RB_STAGE_CONFIRM;
         s_rb_motion_end_ms = sample64;
         s_rb_conf_n = 0;
@@ -2871,7 +2929,9 @@ static int step_smart_raise_light(int16_t x, int16_t y, int16_t z,
         s_rb_valid = false;
         s_rb_wx = x; s_rb_wy = y; s_rb_wz = z;
         s_rb_still = 1;
-        APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_LIGHT path_b_wait_timeout sens=%d", s_raise_sens);
+        diag_record_b_veto(DIAG_VETO_TIMEOUT, x, y, z);
+        APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_LIGHT path_b_wait_timeout sens=%d x=%d y=%d z=%d",
+                s_raise_sens, (int)x, (int)y, (int)z);
       }
     }
   } else if (s_rb_stage == RB_STAGE_CONFIRM) {
@@ -2917,6 +2977,7 @@ static int step_smart_raise_light(int16_t x, int16_t y, int16_t z,
         s_rb_valid = false;
         s_rb_wx = x; s_rb_wy = y; s_rb_wz = z;
         s_rb_still = 1;
+        diag_record_b_veto(DIAG_VETO_DEAD, x, y, z);
         APP_LOG(APP_LOG_LEVEL_INFO,
                 "SOLUNAR_LIGHT path_b_dead_veto sens=%d n=%d slice_sumsq=%d",
                 s_raise_sens, n_seen, (int)slice_sumsq);
@@ -2931,7 +2992,7 @@ static int step_smart_raise_light(int16_t x, int16_t y, int16_t z,
         rb_reset_confirm();
         s_rb_still = 0;
         if (held) {
-          if (try_fire_smart_light(1, sample64, z, (int)sumsq_val)) {
+          if (try_fire_smart_light(1, sample64, x, y, z, (int)sumsq_val)) {
             s_b_viewing = true;
             s_b_vx = nx; s_b_vy = ny; s_b_vz = nz;
             s_b_away_cnt = 0;
@@ -2946,6 +3007,7 @@ static int step_smart_raise_light(int16_t x, int16_t y, int16_t z,
           s_rb_valid = false;
           s_rb_wx = (int16_t)nx; s_rb_wy = (int16_t)ny; s_rb_wz = (int16_t)nz;
           s_rb_still = 1;
+          diag_record_b_veto(DIAG_VETO_LOW_RMS, (int16_t)nx, (int16_t)ny, (int16_t)nz);
           APP_LOG(APP_LOG_LEVEL_INFO,
                   "SOLUNAR_LIGHT path_b_still_adopt sens=%d sumsq=%d",
                   s_raise_sens, (int)sumsq_val);
@@ -3541,7 +3603,7 @@ static void init(void) {
 
   app_message_register_inbox_received(inbox);
   app_message_register_inbox_dropped(in_drop);
-  app_message_open(512, 300);
+  app_message_open(512, 384);
 
   tick_timer_service_subscribe(MINUTE_UNIT, minute_tick_cb);
 

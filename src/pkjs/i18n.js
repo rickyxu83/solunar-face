@@ -155,7 +155,12 @@ var I18N = {
       "pauseNone": "深睡暂停：尚无记录",
       "last8": "最近 8 次触发（新→旧）：",
       "none": "（暂无记录）",
-      "updated": "数据更新于 {t}"
+      "updated": "数据更新于 {t}",
+      "lastTrig": "最近触发矢量：{v}",
+      "lastVeto": "最近 B 否决：{v}",
+      "vetoDead": "死静止",
+      "vetoTimeout": "超时",
+      "vetoLowRms": "微颤不足"
     }
   },
   "zh-TW": {
@@ -248,7 +253,12 @@ var I18N = {
       "pauseNone": "深睡暫停：尚無記錄",
       "last8": "最近 8 次觸發（新→舊）：",
       "none": "（暫無記錄）",
-      "updated": "資料更新於 {t}"
+      "updated": "資料更新於 {t}",
+      "lastTrig": "最近觸發矢量：{v}",
+      "lastVeto": "最近 B 否決：{v}",
+      "vetoDead": "死靜止",
+      "vetoTimeout": "逾時",
+      "vetoLowRms": "微顫不足"
     }
   },
   "en": {
@@ -341,7 +351,12 @@ var I18N = {
       "pauseNone": "Deep-sleep pause: no record yet",
       "last8": "Last 8 activations (newest first):",
       "none": "(none yet)",
-      "updated": "Data updated at {t}"
+      "updated": "Data updated at {t}",
+      "lastTrig": "Last trigger: {v}",
+      "lastVeto": "Last B veto: {v}",
+      "vetoDead": "Dead-still",
+      "vetoTimeout": "Timeout",
+      "vetoLowRms": "Low tremor"
     }
   },
   "ja": {
@@ -434,7 +449,12 @@ var I18N = {
       "pauseNone": "深睡眠停止：記録なし",
       "last8": "最近8回のトリガー（新しい順）：",
       "none": "（記録なし）",
-      "updated": "データ更新 {t}"
+      "updated": "データ更新 {t}",
+      "lastTrig": "直近の点灯ベクトル：{v}",
+      "lastVeto": "直近のB却下：{v}",
+      "vetoDead": "完全静止",
+      "vetoTimeout": "タイムアウト",
+      "vetoLowRms": "微振動不足"
     }
   },
   "ko": {
@@ -527,7 +547,12 @@ var I18N = {
       "pauseNone": "깊은 수면 일시중지: 기록 없음",
       "last8": "최근 8회 트리거(최신순):",
       "none": "(기록 없음)",
-      "updated": "데이터 업데이트 {t}"
+      "updated": "데이터 업데이트 {t}",
+      "lastTrig": "최근 점등 벡터: {v}",
+      "lastVeto": "최근 B 거부: {v}",
+      "vetoDead": "완전 정지",
+      "vetoTimeout": "시간 초과",
+      "vetoLowRms": "미세 떨림 부족"
     }
   },
   "de": {
@@ -620,7 +645,12 @@ var I18N = {
       "pauseNone": "Tiefschlaf-Pause: noch kein Eintrag",
       "last8": "Letzte 8 Auslösungen (neueste zuerst):",
       "none": "(noch keine)",
-      "updated": "Datenstand {t}"
+      "updated": "Datenstand {t}",
+      "lastTrig": "Letzter Auslöser: {v}",
+      "lastVeto": "Letztes B-Veto: {v}",
+      "vetoDead": "Stillstand",
+      "vetoTimeout": "Zeitlimit",
+      "vetoLowRms": "Wenig Zittern"
     }
   },
   "fr": {
@@ -713,7 +743,12 @@ var I18N = {
       "pauseNone": "Pause sommeil profond : aucun enregistrement",
       "last8": "8 dernières activations (plus récentes) :",
       "none": "(aucune)",
-      "updated": "Données mises à jour à {t}"
+      "updated": "Données mises à jour à {t}",
+      "lastTrig": "Dernier déclenchement : {v}",
+      "lastVeto": "Dernier veto B : {v}",
+      "vetoDead": "Immobile",
+      "vetoTimeout": "Délai dépassé",
+      "vetoLowRms": "Tremblement faible"
     }
   },
   "es": {
@@ -806,7 +841,12 @@ var I18N = {
       "pauseNone": "Pausa por sueño profundo: sin registros",
       "last8": "Últimas 8 activaciones (más recientes):",
       "none": "(ninguna)",
-      "updated": "Datos actualizados a las {t}"
+      "updated": "Datos actualizados a las {t}",
+      "lastTrig": "Último disparo: {v}",
+      "lastVeto": "Último veto B: {v}",
+      "vetoDead": "Quieto",
+      "vetoTimeout": "Tiempo agotado",
+      "vetoLowRms": "Temblor bajo"
     }
   },
   "it": {
@@ -899,7 +939,12 @@ var I18N = {
       "pauseNone": "Pausa sonno profondo: nessuna registrazione",
       "last8": "Ultime 8 attivazioni (dalla più recente):",
       "none": "(nessuna)",
-      "updated": "Dati aggiornati alle {t}"
+      "updated": "Dati aggiornati alle {t}",
+      "lastTrig": "Ultimo avvio: {v}",
+      "lastVeto": "Ultimo veto B: {v}",
+      "vetoDead": "Fermo",
+      "vetoTimeout": "Timeout",
+      "vetoLowRms": "Tremore basso"
     }
   },
   "pt": {
@@ -992,7 +1037,12 @@ var I18N = {
       "pauseNone": "Pausa em sono profundo: sem registos",
       "last8": "Últimas 8 ativações (mais recentes):",
       "none": "(nenhuma)",
-      "updated": "Dados atualizados às {t}"
+      "updated": "Dados atualizados às {t}",
+      "lastTrig": "Último disparo: {v}",
+      "lastVeto": "Último veto B: {v}",
+      "vetoDead": "Imóvel",
+      "vetoTimeout": "Tempo esgotado",
+      "vetoLowRms": "Tremor baixo"
     }
   },
   "nl": {
@@ -1085,7 +1135,12 @@ var I18N = {
       "pauseNone": "Diepe-slaap-pauze: nog geen registratie",
       "last8": "Laatste 8 activeringen (nieuwste eerst):",
       "none": "(nog geen)",
-      "updated": "Gegevens bijgewerkt om {t}"
+      "updated": "Gegevens bijgewerkt om {t}",
+      "lastTrig": "Laatste trigger: {v}",
+      "lastVeto": "Laatste B-veto: {v}",
+      "vetoDead": "Stilstand",
+      "vetoTimeout": "Time-out",
+      "vetoLowRms": "Weinig trilling"
     }
   },
   "ru": {
@@ -1178,7 +1233,12 @@ var I18N = {
       "pauseNone": "Пауза в глубоком сне: записей нет",
       "last8": "Последние 8 срабатываний (сначала новые):",
       "none": "(пока нет)",
-      "updated": "Данные обновлены в {t}"
+      "updated": "Данные обновлены в {t}",
+      "lastTrig": "Последний запуск: {v}",
+      "lastVeto": "Последний отказ B: {v}",
+      "vetoDead": "Неподвижно",
+      "vetoTimeout": "Таймаут",
+      "vetoLowRms": "Слабая дрожь"
     }
   },
   "fi": {
@@ -1271,7 +1331,12 @@ var I18N = {
       "pauseNone": "Syvän unen tauko: ei merkintöjä",
       "last8": "Viimeisimmät 8 laukaisua (uusin ensin):",
       "none": "(ei vielä)",
-      "updated": "Tiedot päivitetty {t}"
+      "updated": "Tiedot päivitetty {t}",
+      "lastTrig": "Viimeisin laukaisu: {v}",
+      "lastVeto": "Viimeisin B-esto: {v}",
+      "vetoDead": "Paikallaan",
+      "vetoTimeout": "Aikakatkaisu",
+      "vetoLowRms": "Heikko tärinä"
     }
   },
   "pl": {
@@ -1364,7 +1429,12 @@ var I18N = {
       "pauseNone": "Pauza w głębokim śnie: brak zapisów",
       "last8": "Ostatnie 8 aktywacji (od najnowszej):",
       "none": "(brak)",
-      "updated": "Dane zaktualizowano o {t}"
+      "updated": "Dane zaktualizowano o {t}",
+      "lastTrig": "Ostatni wyzwalacz: {v}",
+      "lastVeto": "Ostatnie weto B: {v}",
+      "vetoDead": "Bezruch",
+      "vetoTimeout": "Limit czasu",
+      "vetoLowRms": "Słabe drżenie"
     }
   }
 };
