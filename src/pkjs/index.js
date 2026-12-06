@@ -184,6 +184,19 @@ var clayConfig = [
       },
       {
         type: 'select',
+        messageKey: 'AnimDuration',
+        label: '动画时长 / Animation length',
+        description: '每次抬腕看表或交互后动画播放的最长时长；到时自动静止省电，重新抬腕即再次播放。 / Maximum duration per viewing or interaction before freezing to save battery; raise wrist again to replay.',
+        defaultValue: '8',
+        options: [
+          { label: '5 秒 / 5 seconds', value: '5' },
+          { label: '8 秒（默认） / 8 seconds (Default)', value: '8' },
+          { label: '15 秒 / 15 seconds', value: '15' },
+          { label: '直到放下手腕 / Until you look away', value: '0' }
+        ]
+      },
+      {
+        type: 'select',
         messageKey: 'DataRefresh',
         label: '数据刷新间隔 / Data refresh',
         description: '天气、气压与鱼讯数据的重算与拉取周期。 / How often weather, pressure and solunar data refresh.',

@@ -78,13 +78,16 @@ static bool wx_is_choppy(int w) {
 #define PERSIST_ANIM_MODE       8   // v0.1.13: 0 off, 1 while looking (default)
 #define PERSIST_RAISE_SENS      9   // v0.1.15: 0 conservative (default), 1 normal, 2 aggressive
 #define PERSIST_SLEEP_PAUSE     10  // v0.1.15: 0 off, 1 pause in deep sleep (default)
+#define PERSIST_ANIM_DURATION   11  // v0.1.16: 5, 8 (default), 15 seconds, or 0 (until look away)
 
 enum {
   ANIM_MODE_OFF     = 0,
   ANIM_MODE_LOOKING = 1
 };
 
-#define ANIM_FRAME_MS          1000  // 1 fps playback while actively looking
+#define ANIM_FPS               4
+#define ANIM_FRAME_MS          250   // 4 fps playback (0.25 s per tick) while looking
+#define ANIM_DURATION_DEFAULT  8     // 8 s default single-session playback cap (0 = until look away)
 #define GAZE_AWAY_FREEZE_MS    1500  // freeze ~1.5 s after lowering wrist away
 #define INTERACT_WINDOW_MS     10000 // ~10 s playback fallback window on interaction
 #define GAZE_POSE_DEBOUNCE     3     // 3 * 20 ms = 60 ms sustained pose change
@@ -145,6 +148,7 @@ static bool s_in_deep_sleep = false;
 static bool s_accel_subscribed = false;
 static bool s_health_subscribed = false;
 static int s_anim_mode = ANIM_MODE_LOOKING;         // 0 off, 1 while looking (default)
+static int s_anim_duration_sec = ANIM_DURATION_DEFAULT; // 5, 8 (default), 15, or 0 (until look away)
 static int s_data_refresh = 30;                     // 15, 30 (default), 60 minutes
 
 static int normalize_raise_sens(int v) {
@@ -171,17 +175,27 @@ static Window *s_win;
 static Window *s_detail_win;
 static Layer *s_scene;
 static Layer *s_detail_layer;
-static int s_frame = 0;
+static int s_phase_ticks = 0;                       // 0 = canonical static frame 0; +1 per 250 ms tick (0.25 s)
 
 // Gaze-driven animation state (zero timers run when frozen!)
 static AppTimer *s_anim_timer = NULL;
 static AppTimer *s_away_timer = NULL;
 static AppTimer *s_interact_timer = NULL;
+static AppTimer *s_deadline_timer = NULL;
+static uint64_t s_play_deadline_ms = 0;
 static bool s_anim_playing = false;
 static bool s_gaze_viewing = false;
 static bool s_interact_active = false;
 static int s_gaze_view_cnt = 0;
 static int s_gaze_away_cnt = 0;
+
+static double anim_phase_sec(void) {
+  return (double)s_phase_ticks * 0.25;
+}
+
+static int round_i(double v) {
+  return (v >= 0.0) ? (int)(v + 0.5) : (int)(v - 0.5);
+}
 
 // Always-on 50 Hz bezel-tap + gaze + smart-raise detector state
 static bool s_accel_has_prev = false;
@@ -630,9 +644,10 @@ static void draw_moon(GContext *ctx, int cx, int cy, int r, double age, bool hal
 }
 
 static void draw_sun(GContext *ctx, int cx, int cy, int r, GColor core, GColor rim) {
-  // Subtle rotating pixel rays
+  // Smooth continuously rotating pixel rays (2 s per ray spacing, exact match at phase 0)
+  double ph_s = anim_phase_sec();
   for (int i = 0; i < 8; i++) {
-    double ang = i * M_PI / 4.0 + ((s_frame % 2) ? (M_PI / 8.0) : 0.0);
+    double ang = i * M_PI / 4.0 + ph_s * (M_PI / 8.0);
     int rx = cx + (int)((r + 4) * cos(ang));
     int ry = cy + (int)((r + 4) * sin(ang));
     px_rect(ctx, rx - 1, ry - 1, 2, 2, GColorPastelYellow);
@@ -751,8 +766,8 @@ static void draw_fog_lighthouse_glow(GContext *ctx, int wl_y, DayPhase ph) {
 static void draw_fog_plane(GContext *ctx, int wl_y, DayPhase ph, int plane) {
   GColor f_hi, f_mid, f_lo;
   fog_palette(ph, &f_hi, &f_mid, &f_lo);
-  // Very slow horizontal drift during animation (1px every 2 frames)
-  double drift = (double)(s_frame % 120) * 0.5;
+  // Very slow continuous horizontal drift during animation (0.5 px/s, 120 s cycle)
+  double drift = fmod(anim_phase_sec(), 120.0) * 0.5;
 
   if (plane == 0) {
     // ---- Heavy distance fog swallowing far coast & lighthouse ----
@@ -892,11 +907,15 @@ static void draw_coast_and_lighthouse(GContext *ctx, int wl_y, DayPhase ph, int 
   // (In WX_FOG, a wide scattered fog-bloom beam is drawn by draw_fog_lighthouse_glow instead.)
   if (lit && weather != WX_FOG) {
     int lan_y = base_y - 17;
-    int max_d = (s_frame % 4 < 2) ? 54 : 44;
+    double ph_s = anim_phase_sec();
+    // Smooth 4 s breathing beam length (54..44 px) + gentle sweep angle (0 tilt & 54 px at phase 0)
+    int max_d = 49 + round_i(5.0 * cos(M_PI * 0.5 * ph_s));
+    double beam_tilt = 0.09 * sin(M_PI * 0.5 * ph_s);
     for (int d = 4; d < max_d; d++) {
       int bx = lh_x - d;
       if (bx < 0) break;
       int half_h = 1 + d / 7;
+      int cy_beam = lan_y + (int)((double)d * beam_tilt);
       for (int dy = -half_h; dy <= half_h; dy++) {
         // Dense near the lantern, softly tapering dither farther out
         bool draw_px = (d < 16) ? (((bx + dy) & 1) == 0)
@@ -905,7 +924,10 @@ static void draw_coast_and_lighthouse(GContext *ctx, int wl_y, DayPhase ph, int 
                                    (((bx & 3) == 2) && ((dy & 1) == 1)));
         if (draw_px) {
           GColor bc = (d < 20 && abs(dy) <= half_h / 2) ? GColorYellow : GColorPastelYellow;
-          px_rect(ctx, bx, lan_y + dy, 1, 1, bc);
+          int py = cy_beam + dy;
+          if (py >= 46 && py < wl_y) {
+            px_rect(ctx, bx, py, 1, 1, bc);
+          }
         }
       }
     }
@@ -1077,13 +1099,16 @@ static void draw_bubble(GContext *ctx, int x, int y, const char *s, GColor bg) {
 
 // Shared position of the leaping trophy fish during Major periods so the taut
 // fishing line and rod tip flex stay locked to the airborne fish every frame.
+// Continuously parameterized over the 8 s leap cycle (exact peak match at phase 0).
 static void trophy_fish_pos(int wl_y, int *lx_out, int *ly_out) {
-  int cyc = (s_frame + 3) % 8;
-  int jh = 19 + (int)(12.0 * sin(M_PI * (double)cyc / 7.0));
+  double ph_s = anim_phase_sec();
+  double cyc = fmod(ph_s + 3.0, 8.0);
+  int jh = 19 + (int)(12.0 * sin(M_PI * cyc / 8.0));
+  int dx = round_i(7.0 * sin(2.0 * M_PI * ph_s / 8.0));
 #if defined(PBL_RECT)
-  *lx_out = W - 48 + (cyc - 3) * 2;
+  *lx_out = W - 48 + dx;
 #else
-  *lx_out = W - 76 + (cyc - 3) * 2;
+  *lx_out = W - 76 + dx;
 #endif
   *ly_out = wl_y - jh;
 }
@@ -1173,7 +1198,9 @@ static void draw_taut_line(GContext *ctx, int x0, int y0, int x1, int y1,
 static void draw_boat_and_angler(GContext *ctx, int bx, int wl_y,
                                  PeriodState ps, DayPhase ph, int weather,
                                  bool fresh) {
-  int bob_dy = (s_frame % 2 == 0) ? 0 : 1;
+  double ph_s = anim_phase_sec();
+  // Smooth 2 s continuous hull bob (0 px at phase 0, 0..2 px gentle wave rise/fall)
+  int bob_dy = round_i(1.0 - cos(M_PI * ph_s));
   int by = wl_y + bob_dy; // hull waterline reference
   bool lantern_on = (ph == PH_NIGHT || ph == PH_DUSK || wx_is_low_vis(weather));
   bool bent_rod = (ps == PERIOD_MAJOR);
@@ -1294,8 +1321,9 @@ static void draw_boat_and_angler(GContext *ctx, int bx, int wl_y,
   // Expressive action bubble cleanly positioned above angler's hat
   if (ps == PERIOD_MAJOR) {
     draw_bubble(ctx, ax + 10, ay - 22, "!", GColorChromeYellow);
-  } else if (ps == PERIOD_NONE && fresh && (s_frame % 4 < 2)) {
-    draw_bubble(ctx, ax + 10, ay - 22, "Z", GColorWhite);
+  } else if (ps == PERIOD_NONE && fresh && (fmod(ph_s, 4.0) < 2.0)) {
+    int z_dy = (int)(fmod(ph_s, 2.0) * 1.5);
+    draw_bubble(ctx, ax + 10, ay - 22 - z_dy, "Z", GColorWhite);
   }
 }
 
@@ -1498,22 +1526,25 @@ static void scene_update(Layer *layer, GContext *ctx) {
   } else {
     cl_hi = GColorWhite; cl_mid = GColorWhite; cl_sh = GColorBabyBlueEyes;
   }
-  int cshift = (s_frame % 48) / 4;
+  double ph_s = anim_phase_sec();
+  int base_sec = (int)floor(ph_s);
+  double cshift_f = fmod(ph_s, 48.0) * 0.25;
+  int cshift = (int)cshift_f;
   if (weather == WX_CLEAR) {
 #if defined(PBL_RECT)
     draw_cloud(ctx, W - 46 - cshift, 44, cl_hi, cl_mid, cl_sh);
 #else
-    draw_cloud(ctx, W - 76 - cshift / 2, 64, cl_hi, cl_mid, cl_sh);
+    draw_cloud(ctx, W - 76 - (int)(cshift_f * 0.5), 64, cl_hi, cl_mid, cl_sh);
 #endif
   } else if (weather == WX_CLOUDY) {
-    draw_cloud(ctx, 10 + cshift / 2, 46, cl_hi, cl_mid, cl_sh);
+    draw_cloud(ctx, 10 + (int)(cshift_f * 0.5), 46, cl_hi, cl_mid, cl_sh);
     draw_cloud(ctx, W - 44 - cshift, 42, cl_hi, cl_mid, cl_sh);
   } else if (weather == WX_FOG) {
     // Soft outlineless dithered high-mist puffs (no crisp black-outlined clouds in fog)
     GColor f_hi, f_mid, f_lo;
     fog_palette(ph, &f_hi, &f_mid, &f_lo);
-    int drift = (s_frame / 2) % 24;
-    int px_centers[2] = { 28 + drift / 2, W - 36 - drift / 2 };
+    int pshift = (int)(fmod(ph_s, 48.0) * 0.25);
+    int px_centers[2] = { 28 + pshift, W - 36 - pshift };
     int py_centers[2] = { 54, 52 };
     for (int k = 0; k < 2; k++) {
       for (int dy = -6; dy <= 6; dy++) {
@@ -1610,9 +1641,10 @@ static void scene_update(Layer *layer, GContext *ctx) {
   // Diagonal shimmering underwater light shafts (sunbeams in day, moonbeams at night)
   if (!wx_hides_sun(weather)) {
     int ray_bases[3] = { W * 28 / 100, W * 58 / 100, W * 82 / 100 };
+    int ray_sway = round_i(3.0 * sin(2.0 * M_PI * ph_s / 6.0));
     for (int r = 0; r < 3; r++) {
       for (int dy = 3; dy < water_h - 14; dy += 3) {
-        int rx = ray_bases[r] - dy / 3;
+        int rx = ray_bases[r] + ray_sway - dy / 3;
         int rw = 5 + dy / 10;
         for (int dx = 0; dx < rw; dx += 3) {
           if (((rx + dx + dy) & 3) == 0) {
@@ -1637,28 +1669,36 @@ static void scene_update(Layer *layer, GContext *ctx) {
     px_rect(ctx, x, ry, 6, 3, ink());
     px_rect(ctx, x + 1, ry, 4, 2, (ph == PH_NIGHT) ? GColorOxfordBlue : GColorDarkGray);
   }
-  // Swaying underwater kelp stalks (animated gently with s_frame)
+  // Swaying underwater kelp stalks (smooth continuous phase, exact match at phase 0)
   int kelp_xs[5] = { 24, 34, W - 42, W - 28, W - 18 };
   for (int k = 0; k < 5; k++) {
     int kx = kelp_xs[k];
     int kh = 16 + (k % 3) * 7;
     for (int step = 0; step < kh; step += 2) {
-      int sway = ((step / 4 + s_frame + k) % 2 == 0) ? 0 : 1;
+      double sway_f = 0.5 * (1.0 - cos(M_PI * (ph_s + (double)(step / 4 + k)))) +
+                      0.5 * sin(M_PI * ph_s) * ((double)step / (double)kh);
+      int sway = round_i(sway_f);
       px_rect(ctx, kx + sway, SCENE_H - 8 - step, 2, 2,
               (step % 4 == 0) ? kelp_hi : kelp_c);
     }
   }
 
-  // Shimmering waterline foam & full-depth wave ripples
+  // Shimmering waterline foam & full-depth wave ripples (smooth phase glide)
   px_rect(ctx, 0, wl_y, W, 1, w_hi);
-  for (int x = 0; x < W; x += 6) {
-    int p = ((x / 6) + s_frame) % 3;
-    if (p != 2) px_rect(ctx, x, wl_y, 3, 1, w_foam);
+  int fshift = round_i(fmod(ph_s, 3.0) * 6.0) % 18;
+  for (int x = -18; x < W + 18; x += 6) {
+    int cell = ((x + 18) / 6) % 3;
+    int sx = x - fshift;
+    if (cell != 2 && sx + 3 > 0 && sx < W) {
+      int x0 = (sx < 0) ? 0 : sx;
+      int x1 = (sx + 3 > W) ? W : (sx + 3);
+      px_rect(ctx, x0, wl_y, x1 - x0, 1, w_foam);
+    }
   }
   int rstep = wx_is_choppy(weather) ? 10 : 16;
   for (int ry = wl_y + 6; ry < SCENE_H - 14; ry += 8) {
     GColor rc = (ry < wy1) ? w_hi : (ry < wy2) ? w_top : w_mid;
-    int off = (((ry - wl_y) / 8) * 5 + s_frame * 2) % rstep;
+    int off = (((ry - wl_y) / 8) * 5 + (int)(ph_s * 2.0)) % rstep;
     for (int x = 4 + off; x < W - 4; x += rstep) {
       px_rect(ctx, x, ry, (ry < wy1) ? 5 : 4, 1, rc);
       if (wx_is_choppy(weather) && ry < wy1 && ((x + ry) % 2 == 0)) {
@@ -1708,7 +1748,7 @@ static void scene_update(Layer *layer, GContext *ctx) {
   for (int i = 0; i < 3; i++) {
     int dir = (i % 2 == 0) ? 1 : -1;
     int spd = (ps == PERIOD_NONE) ? 2 : 4;
-    int prog = (s_frame * spd + i * 47 + 22) % span_fx;
+    int prog = ((int)(ph_s * (double)spd) + i * 47 + 22) % span_fx;
     int fx = (dir > 0) ? (min_fx + prog) : (max_fx - prog);
 
     if (ps == PERIOD_MAJOR && i == 0) {
@@ -1746,24 +1786,26 @@ static void scene_update(Layer *layer, GContext *ctx) {
     if (ps == PERIOD_MAJOR) {
       fy = wl_y + 18 + (i - 1) * 20;
     } else if (ps == PERIOD_MINOR) {
-      // Minor: grazing high near the surface + concentric feeding ripples + bubbles
+      // Minor: grazing high near the surface + continuously expanding feeding ripples + bubbles
       if (i == 0) {
-        fx = boat_x + 106 + ((s_frame % 4) - 2) * 2;
+        fx = boat_x + 106 + round_i(-4.0 * cos(M_PI * 0.5 * ph_s));
         if (fx > W - 26) fx = W - 26;
         dir = -1; // facing toward the dangling baited hook!
-        fy = wl_y + 11 + ((s_frame % 2 == 0) ? -1 : 1);
+        fy = wl_y + 11 + round_i(-1.0 * cos(M_PI * ph_s));
         int rx = fx - 9;
-        px_rect(ctx, rx - 10, wl_y + 1, 20, 1, w_mid);
-        px_rect(ctx, rx - 9,  wl_y,     18, 1, GColorWhite);
-        px_rect(ctx, rx - 13, wl_y + 3, 26, 1, GColorWhite);
-        px_rect(ctx, rx - 6,  wl_y + 5, 12, 1, w_hi);
+        int rip = round_i(3.0 * (0.5 - 0.5 * cos(M_PI * ph_s)));
+        px_rect(ctx, rx - 10 - rip, wl_y + 1, 20 + rip * 2, 1, w_mid);
+        px_rect(ctx, rx - 9  - rip, wl_y,     18 + rip * 2, 1, GColorWhite);
+        px_rect(ctx, rx - 13 - rip, wl_y + 3, 26 + rip * 2, 1, GColorWhite);
+        px_rect(ctx, rx - 6  - rip, wl_y + 5, 12 + rip * 2, 1, w_hi);
         px_rect(ctx, rx - 1,  wl_y - 4, 2,  2, w_top);
         px_rect(ctx, rx - 1,  wl_y - 5, 2,  2, GColorWhite);
       } else {
         fy = wl_y + 16 + i * 13;
         if (i == 1) {
-          px_rect(ctx, fx - 8, wl_y,     16, 1, GColorWhite);
-          px_rect(ctx, fx - 5, wl_y + 2, 10, 1, w_hi);
+          int rip1 = round_i(2.0 * (0.5 - 0.5 * cos(M_PI * ph_s)));
+          px_rect(ctx, fx - 8 - rip1, wl_y,     16 + rip1 * 2, 1, GColorWhite);
+          px_rect(ctx, fx - 5 - rip1, wl_y + 2, 10 + rip1 * 2, 1, w_hi);
         }
       }
     } else {
@@ -1772,11 +1814,11 @@ static void scene_update(Layer *layer, GContext *ctx) {
       if (fy < wl_y + 22) fy = wl_y + 22;
     }
     if (fy > SCENE_H - 14) fy = SCENE_H - 14;
-    draw_fish_swim(ctx, fx, fy, dir, f_dk[i], f_main[i], f_belly[i], f_fin[i], s_frame);
+    draw_fish_swim(ctx, fx, fy, dir, f_dk[i], f_main[i], f_belly[i], f_fin[i], base_sec);
 
-    // Subtle rising underwater air bubble near active fish
+    // Subtle rising underwater air bubble near active fish (continuous 6 s cycle)
     if (ps != PERIOD_NONE && i == 1) {
-      int bub_y = fy - 10 - (s_frame % 6) * 2;
+      int bub_y = fy - 10 - (int)(fmod(ph_s, 6.0) * 2.0);
       if (bub_y > wl_y + 3) px_rect(ctx, fx + 8 * dir, bub_y, 2, 2, GColorWhite);
     }
   }
@@ -1785,8 +1827,8 @@ static void scene_update(Layer *layer, GContext *ctx) {
   if (weather == WX_RAIN || weather == WX_SNOW || weather == WX_STORM) {
     int count = (weather == WX_STORM) ? 38 : 26;
     for (int i = 0; i < count; i++) {
-      int x = (hash1(i * 53) + s_frame * 7) % W;
-      int y = (hash1(i * 97) + s_frame * 29) % wl_y;
+      int x = (hash1(i * 53) + (int)(ph_s * 7.0)) % W;
+      int y = (hash1(i * 97) + (int)(ph_s * 29.0)) % wl_y;
       if (weather == WX_SNOW) {
         px_rect(ctx, x, y, 2, 2, GColorWhite);
       } else {
@@ -1795,7 +1837,7 @@ static void scene_update(Layer *layer, GContext *ctx) {
       }
     }
     // Crisp pixel zigzag lightning bolt dropping from center thundercloud into open sky
-    if (weather == WX_STORM && (s_frame % 3 != 2)) {
+    if (weather == WX_STORM && (base_sec % 3 != 2)) {
 #if defined(PBL_RECT)
       int bx0 = 104;
       int by0 = 62;
@@ -2057,9 +2099,21 @@ static int normalize_anim_mode(int v) {
   return (v == ANIM_MODE_OFF) ? ANIM_MODE_OFF : ANIM_MODE_LOOKING;
 }
 
+static int normalize_anim_duration(int v) {
+  if (v == 0 || v == 5 || v == 8 || v == 15) return v;
+  return ANIM_DURATION_DEFAULT;
+}
+
 static int normalize_data_refresh(int v) {
   if (v == 15 || v == 30 || v == 60) return v;
   return 30;
+}
+
+static uint64_t now_epoch_ms(void) {
+  time_t s = 0;
+  uint16_t ms = 0;
+  time_ms(&s, &ms);
+  return (uint64_t)s * 1000ULL + (uint64_t)ms;
 }
 
 static void cancel_anim_timer(void) {
@@ -2084,10 +2138,19 @@ static void cancel_interact_timer(void) {
   s_interact_active = false;
 }
 
+static void cancel_deadline_timer(void) {
+  if (s_deadline_timer) {
+    app_timer_cancel(s_deadline_timer);
+    s_deadline_timer = NULL;
+  }
+  s_play_deadline_ms = 0;
+}
+
 static void stop_anim_timers(void) {
   cancel_anim_timer();
   cancel_away_timer();
   cancel_interact_timer();
+  cancel_deadline_timer();
 }
 
 static void freeze_animation(const char *reason) {
@@ -2095,13 +2158,27 @@ static void freeze_animation(const char *reason) {
   stop_anim_timers();
   s_anim_playing = false;
   // Always settle on canonical static frame 0 (level boat, peak heroic leap in Major)
-  bool frame_reset = (s_frame != 0);
-  s_frame = 0;
+  bool frame_reset = (s_phase_ticks != 0);
+  s_phase_ticks = 0;
   if (s_scene && (was_playing || frame_reset)) {
     layer_mark_dirty(s_scene);
   }
-  APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_ANIM freeze reason=%s was=%d frame=%d",
-          reason, was_playing ? 1 : 0, s_frame);
+  APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_ANIM freeze reason=%s was=%d ticks=%d",
+          reason, was_playing ? 1 : 0, s_phase_ticks);
+}
+
+static void deadline_freeze_cb(void *data) {
+  (void)data;
+  s_deadline_timer = NULL;
+  s_play_deadline_ms = 0;
+  freeze_animation("duration_cap");
+}
+
+static void arm_play_deadline(uint32_t cap_ms) {
+  cancel_deadline_timer();
+  if (cap_ms == 0) return; // 0 = until you look away (no cap)
+  s_play_deadline_ms = now_epoch_ms() + (uint64_t)cap_ms;
+  s_deadline_timer = app_timer_register(cap_ms, deadline_freeze_cb, NULL);
 }
 
 static void timer_cb(void *data) {
@@ -2111,26 +2188,38 @@ static void timer_cb(void *data) {
       window_stack_get_top_window() != s_win) {
     return;
   }
-  s_frame++;
+  if (s_play_deadline_ms > 0 && now_epoch_ms() >= s_play_deadline_ms) {
+    freeze_animation("duration_cap");
+    return;
+  }
+  s_phase_ticks++;
   if (s_scene) layer_mark_dirty(s_scene);
-  APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_ANIM tick frame=%d view=%d inter=%d",
-          s_frame, s_gaze_viewing ? 1 : 0, s_interact_active ? 1 : 0);
+  APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_ANIM tick ticks=%d ph100=%d view=%d inter=%d",
+          s_phase_ticks, s_phase_ticks * 25, s_gaze_viewing ? 1 : 0, s_interact_active ? 1 : 0);
   s_anim_timer = app_timer_register(ANIM_FRAME_MS, timer_cb, NULL);
 }
 
-static void start_anim_playing(const char *reason) {
+static void start_anim_playing(const char *reason, bool reset_deadline) {
   if (s_anim_mode != ANIM_MODE_LOOKING) return;
   if (window_stack_get_top_window() != s_win) return;
 
   cancel_away_timer();
-  if (s_anim_playing && s_anim_timer) return;
+  bool already_playing = (s_anim_playing && s_anim_timer != NULL);
+
+  if (!already_playing || reset_deadline) {
+    uint32_t dur_ms = (s_anim_duration_sec > 0) ? ((uint32_t)s_anim_duration_sec * 1000U) : 0U;
+    arm_play_deadline(dur_ms);
+  }
+
+  if (already_playing) return;
 
   s_anim_playing = true;
-  s_frame++;
+  s_phase_ticks++;
   if (s_scene) layer_mark_dirty(s_scene);
   cancel_anim_timer();
   s_anim_timer = app_timer_register(ANIM_FRAME_MS, timer_cb, NULL);
-  APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_ANIM play reason=%s frame=%d", reason, s_frame);
+  APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_ANIM play reason=%s ticks=%d dur=%d",
+          reason, s_phase_ticks, s_anim_duration_sec);
 }
 
 static void away_freeze_cb(void *data) {
@@ -2146,8 +2235,8 @@ static void interact_end_cb(void *data) {
   s_interact_active = false;
   if (s_gaze_viewing && s_anim_mode == ANIM_MODE_LOOKING &&
       window_stack_get_top_window() == s_win) {
-    // Still looking at the watch: keep playing smoothly until wrist lowers
-    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_ANIM interact_end keep_viewing frame=%d", s_frame);
+    // Still looking at the watch: keep playing smoothly until duration_cap or wrist lowers
+    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_ANIM interact_end keep_viewing ticks=%d", s_phase_ticks);
     return;
   }
   freeze_animation("interact_end");
@@ -2158,16 +2247,21 @@ static void trigger_interact_window(const char *reason) {
   cancel_away_timer();
   cancel_interact_timer();
   s_interact_active = true;
-  s_interact_timer = app_timer_register(INTERACT_WINDOW_MS, interact_end_cb, NULL);
+  uint32_t win_ms = INTERACT_WINDOW_MS;
+  if (s_anim_duration_sec > 0) {
+    uint32_t dur_ms = (uint32_t)s_anim_duration_sec * 1000U;
+    if (dur_ms < win_ms) win_ms = dur_ms;
+  }
+  s_interact_timer = app_timer_register(win_ms, interact_end_cb, NULL);
   if (window_stack_get_top_window() == s_win) {
-    start_anim_playing(reason);
+    start_anim_playing(reason, true);
   }
 }
 
 static void on_gaze_enter(void) {
   cancel_away_timer();
   if (s_anim_mode == ANIM_MODE_LOOKING && window_stack_get_top_window() == s_win) {
-    start_anim_playing("gaze_view");
+    start_anim_playing("gaze_view", false);
   }
 }
 
@@ -2176,8 +2270,8 @@ static void on_gaze_leave(void) {
   cancel_interact_timer();
   if (s_anim_playing && !s_away_timer) {
     s_away_timer = app_timer_register(GAZE_AWAY_FREEZE_MS, away_freeze_cb, NULL);
-    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_ANIM away_pending ms=%d frame=%d",
-            GAZE_AWAY_FREEZE_MS, s_frame);
+    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_ANIM away_pending ms=%d ticks=%d",
+            GAZE_AWAY_FREEZE_MS, s_phase_ticks);
   }
 }
 
@@ -2187,7 +2281,7 @@ static void apply_anim_mode_policy(void) {
     return;
   }
   if (s_gaze_viewing && window_stack_get_top_window() == s_win) {
-    start_anim_playing("mode_on");
+    start_anim_playing("mode_on", true);
   } else {
     freeze_animation("mode_idle");
   }
@@ -2210,13 +2304,6 @@ static void on_app_focus(bool in_focus) {
   if (s_anim_mode == ANIM_MODE_LOOKING && window_stack_get_top_window() == s_win) {
     trigger_interact_window("focus");
   }
-}
-
-static uint64_t now_epoch_ms(void) {
-  time_t s = 0;
-  uint16_t ms = 0;
-  time_ms(&s, &ms);
-  return (uint64_t)s * 1000ULL + (uint64_t)ms;
 }
 
 static void toggle_detail_page(const char *src) {
@@ -2796,6 +2883,12 @@ static void inbox(DictionaryIterator *it, void *ctx) {
     anim_changed = true;
     APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_CFG set anim_mode=%d", s_anim_mode);
   }
+  if ((t = dict_find(it, MESSAGE_KEY_AnimDuration))) {
+    s_anim_duration_sec = normalize_anim_duration(parse_tuple_int(t, ANIM_DURATION_DEFAULT));
+    persist_write_int(PERSIST_ANIM_DURATION, s_anim_duration_sec);
+    anim_changed = true;
+    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_CFG set anim_dur=%d", s_anim_duration_sec);
+  }
   if ((t = dict_find(it, MESSAGE_KEY_DataRefresh))) {
     s_data_refresh = normalize_data_refresh(parse_tuple_int(t, 30));
     persist_write_int(PERSIST_DATA_REFRESH, s_data_refresh);
@@ -2853,8 +2946,8 @@ static void inbox(DictionaryIterator *it, void *ctx) {
 #undef GETI
   if (got_data) {
     persist_write_data(PERSIST_DATA, &s_data, sizeof(s_data));
-    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_DATA rx playing=%d frame=%d wx=%d",
-            s_anim_playing ? 1 : 0, s_frame, (int)s_data.weather);
+    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_DATA rx playing=%d ticks=%d wx=%d",
+            s_anim_playing ? 1 : 0, s_phase_ticks, (int)s_data.weather);
   }
   if (anim_changed) {
     apply_anim_mode_policy();
@@ -2912,6 +3005,9 @@ static void init(void) {
   } else {
     s_anim_mode = ANIM_MODE_LOOKING;
   }
+  if (persist_exists(PERSIST_ANIM_DURATION)) {
+    s_anim_duration_sec = normalize_anim_duration(persist_read_int(PERSIST_ANIM_DURATION));
+  }
   if (persist_exists(PERSIST_DATA_REFRESH)) {
     s_data_refresh = normalize_data_refresh(persist_read_int(PERSIST_DATA_REFRESH));
   }
@@ -2924,8 +3020,8 @@ static void init(void) {
   if (persist_exists(PERSIST_SLEEP_PAUSE)) {
     s_sleep_pause = persist_read_int(PERSIST_SLEEP_PAUSE) != 0;
   }
-  APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_CFG init smart_light=%d raise_sens=%d sleep_pause=%d anim_mode=%d",
-          s_smart_light ? 1 : 0, s_raise_sens, s_sleep_pause ? 1 : 0, s_anim_mode);
+  APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_CFG init smart_light=%d raise_sens=%d sleep_pause=%d anim_mode=%d anim_dur=%d",
+          s_smart_light ? 1 : 0, s_raise_sens, s_sleep_pause ? 1 : 0, s_anim_mode, s_anim_duration_sec);
 
   s_win = window_create();
   window_set_window_handlers(s_win, (WindowHandlers){
