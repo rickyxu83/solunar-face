@@ -132,10 +132,12 @@ enum {
 //   staying inside enter+5 deg = 29/35/41 deg; exit -> transit veto, v0.1.25).
 // Path B (secondary, lying down; disabled in Conservative tier):
 //   relative rotation vs a still-window-refreshed baseline (8 samples, L1 drift <= 40 mg,
-//   outside viewing pose only) that freezes on rotation start, then 4-stage confirmation:
-//   (1) >= 24/22 deg within 2 s, (2) EMA angle plateau (alpha=0.30, <2.5 deg across 200 ms,
-//   max 900 ms else timeout veto), (2.5) 0.46 s post-plateau gap (>10 deg drift cancels into
-//   fresh attempt; v0.1.25), (3) 0.40 s confirm window: RMS >= 25 mg & no 160 ms dead-still (<10 mg).
+//   outside viewing pose only) that freezes on rotation start, then RTW-style confirmation (v0.1.25):
+//   (1) >= 35/32 deg within 2 s, (2) EMA angle plateau (alpha=0.30, <2.5 deg across 200 ms,
+//   max 900 ms else timeout veto), (2.5) 0.20 s post-plateau gap (>10 deg drift cancels into
+//   fresh attempt), (3) 0.40 s confirm window: every tick must stay >= raise angle & <= 10 deg
+//   from plateau (else cancel, no veto); tremor RMS >= 25 mg skips first 3 samples (60 ms);
+//   any 160 ms dead-still slice (< 10 mg) -> dead-still veto & re-anchor.
 // Deep-sleep pause: while Pebble Health reports HealthActivityRestfulSleep, accel sampling
 //   is fully unsubscribed; restored cleanly on wake.
 // Calls light_enable_interaction() only; NEVER calls light_enable(false).
@@ -150,15 +152,15 @@ enum {
 #define WRB_REFILL_SAMPLES       8
 #define WRB_REFILL_DRIFT_MG     40
 #define WRB_RAISE_WINDOW_MS   2000
-#define WRB_SETTLE_JERK_MG     200
 #define WRB_EMA_ALPHA         0.30   // Stage 2: EMA smoothing factor for angle plateau detection
 #define WRB_PLATEAU_SAMPLES     10   // Stage 2: 200 ms plateau window (10 * 20 ms at 50 Hz)
 #define WRB_PLATEAU_MAX_X10     25   // Stage 2: max theta span < 2.5 deg (25 tenths of a deg)
 #define WRB_WAIT_TIMEOUT_N      45   // Stage 2: max 900 ms wait (45 * 20 ms); timeout -> veto & re-anchor
-#define WRB_DELAY_SAMPLES       23   // Stage 2.5: 0.46 s (~0.45 s) post-plateau settling gap (v0.1.25)
-#define WRB_DELAY_DRIFT_X10    100   // Stage 2.5: cancel if smoothed vector leaves plateau by > 10.0 deg
+#define WRB_DELAY_SAMPLES       10   // Stage 2.5: 0.20 s post-plateau settling gap (10 * 20 ms; v0.1.25 RTW)
+#define WRB_DELAY_DRIFT_X10    100   // Stage 2.5/3: cancel if smoothed vector leaves plateau by > 10.0 deg
 #define WRB_CONFIRM_SAMPLES     20   // Stage 3: 0.40 s confirmation window (20 * 20 ms)
-#define WRB_TREMOR_RMS_MG       25   // Stage 3: whole-window hand-tremor RMS >= 25 mg (unchanged)
+#define WRB_CONFIRM_SKIP         3   // Stage 3: skip first 3 samples (60 ms) in tremor RMS (RTW arrival transient)
+#define WRB_TREMOR_RMS_MG       25   // Stage 3: remaining-sample hand-tremor RMS >= 25 mg (unchanged)
 #define WRB_DEAD_SLICE_SAMPLES   8   // Stage 3: ~150 ms dead-still sub-slice (8 * 20 ms = 160 ms)
 #define WRB_DEAD_RMS_MG         10   // Stage 3: dead-still slice RMS < 10 mg -> veto!
 
@@ -230,7 +232,13 @@ static double wra_exit_cos(void) {
 }
 
 static double wrb_raise_cos(void) {
-  static const double v[3] = { 0.866, 0.9135, 0.927 }; // (B off) / 24 / 22 deg
+  // v0.1.25 RTW amendment: raised Normal 24 -> 35 deg (equiv to RTW 600 mg in-bed chord)
+  static const double v[3] = { 0.8192, 0.8192, 0.8480 }; // (B off) / 35 / 32 deg
+  return v[s_raise_sens];
+}
+
+static int wrb_raise_deg_x10(void) {
+  static const int v[3] = { 350, 350, 320 }; // (B off) / 35.0 / 32.0 deg
   return v[s_raise_sens];
 }
 
@@ -512,10 +520,10 @@ static uint64_t s_pa_anchor_ms = 0;
 // Path B: relative rotation vs a still-window-refreshed resting baseline + 3-stage confirmation (v0.1.21/0.1.22)
 enum {
   RB_STAGE_IDLE     = 0,
-  RB_STAGE_ROTATE   = 1,  // Stage 1: waiting for >= 24/22 deg within 2 s
+  RB_STAGE_ROTATE   = 1,  // Stage 1: waiting for >= 35/32 deg within 2 s (v0.1.25 RTW)
   RB_STAGE_WAIT_END = 2,  // Stage 2: waiting for EMA angle plateau (200 ms < 2.5 deg, max 900 ms)
-  RB_STAGE_DELAY    = 3,  // Stage 2.5: 0.45 s post-plateau gap (>10 deg drift cancels; v0.1.25)
-  RB_STAGE_CONFIRM  = 4   // Stage 3: 0.40 s tremor window w/ 160 ms dead-still veto (< 10 mg)
+  RB_STAGE_DELAY    = 3,  // Stage 2.5: 0.20 s post-plateau gap (>10 deg drift cancels; v0.1.25 RTW)
+  RB_STAGE_CONFIRM  = 4   // Stage 3: 0.40 s RTW confirm (per-tick pose, skip 3 samples RMS, dead-still veto)
 };
 static bool s_rb_valid = false;
 static int32_t s_rb_bx = 0, s_rb_by = 0, s_rb_bz = 0;
@@ -2741,6 +2749,25 @@ static void rb_reset_confirm(void) {
   s_rb_conf_sumsq = 0;
 }
 
+static void rb_cancel_and_reanchor(uint64_t sample64, int drift_x10, const char *from_stage) {
+  // Hand moved > 10 deg away from plateau (e.g. dropped to bed then immediately raised again):
+  // cancel this attempt (no veto recorded) and start a fresh Stage 1 anchored at the plateau pose.
+  int32_t new_bx = (int32_t)(s_rb_px + (s_rb_px >= 0 ? 0.5 : -0.5));
+  int32_t new_by = (int32_t)(s_rb_py + (s_rb_py >= 0 ? 0.5 : -0.5));
+  int32_t new_bz = (int32_t)(s_rb_pz + (s_rb_pz >= 0 ? 0.5 : -0.5));
+  double cur_ex = s_rb_ex, cur_ey = s_rb_ey, cur_ez = s_rb_ez;
+  rb_reset_confirm();
+  s_rb_bx = new_bx; s_rb_by = new_by; s_rb_bz = new_bz;
+  s_rb_valid = true;
+  s_rb_still = 0;
+  s_rb_stage = RB_STAGE_ROTATE;
+  s_rb_start_ms = sample64;
+  s_rb_ex = cur_ex; s_rb_ey = cur_ey; s_rb_ez = cur_ez;
+  s_rb_max_deg_x10 = drift_x10;
+  APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_LIGHT path_b_%s_cancel sens=%d drift10=%d",
+          from_stage, s_raise_sens, drift_x10);
+}
+
 static void smart_raise_reset(void) {
   s_pa_armed = false;
   s_pa_settle = 0;
@@ -3048,7 +3075,7 @@ static int step_smart_raise_light(int16_t x, int16_t y, int16_t z,
       }
 
       if (plateau_ok) {
-        // Stage 2 plateau established (< 2.5 deg across 200 ms) -> Stage 2.5: 0.45 s settling gap (v0.1.25)
+        // Stage 2 plateau established (< 2.5 deg across 200 ms) -> Stage 2.5: 0.20 s settling gap (v0.1.25 RTW)
         s_rb_stage = RB_STAGE_DELAY;
         s_rb_motion_end_ms = sample64;
         s_rb_px = s_rb_ex; s_rb_py = s_rb_ey; s_rb_pz = s_rb_ez;
@@ -3066,8 +3093,8 @@ static int step_smart_raise_light(int16_t x, int16_t y, int16_t z,
       }
     }
   } else if (s_rb_stage == RB_STAGE_DELAY) {
-    // Stage 2.5 (v0.1.25): 0.45 s post-plateau gap so bed-landing rebound decays before Stage 3.
-    // Monitor only coarse movement (> 10 deg away from plateau vector -> cancel & start fresh attempt).
+    // Stage 2.5 (v0.1.25 RTW): 0.20 s post-plateau gap so bed-landing rebound decays before Stage 3.
+    // Monitor coarse movement (> 10 deg away from plateau vector -> cancel & start fresh attempt).
     s_rb_ex = WRB_EMA_ALPHA * (double)x + (1.0 - WRB_EMA_ALPHA) * s_rb_ex;
     s_rb_ey = WRB_EMA_ALPHA * (double)y + (1.0 - WRB_EMA_ALPHA) * s_rb_ey;
     s_rb_ez = WRB_EMA_ALPHA * (double)z + (1.0 - WRB_EMA_ALPHA) * s_rb_ez;
@@ -3077,55 +3104,39 @@ static int step_smart_raise_light(int16_t x, int16_t y, int16_t z,
 
     int drift_x10 = vec_angle_x10_d(s_rb_ex, s_rb_ey, s_rb_ez, s_rb_px, s_rb_py, s_rb_pz);
     if (drift_x10 > WRB_DELAY_DRIFT_X10) {
-      // Hand moved > 10 deg during gap (e.g. dropped to bed then immediately raised again):
-      // cancel this attempt (no veto recorded) and start a fresh Stage 1 anchored at the plateau pose.
-      int32_t new_bx = (int32_t)(s_rb_px + (s_rb_px >= 0 ? 0.5 : -0.5));
-      int32_t new_by = (int32_t)(s_rb_py + (s_rb_py >= 0 ? 0.5 : -0.5));
-      int32_t new_bz = (int32_t)(s_rb_pz + (s_rb_pz >= 0 ? 0.5 : -0.5));
-      double cur_ex = s_rb_ex, cur_ey = s_rb_ey, cur_ez = s_rb_ez;
-      rb_reset_confirm();
-      s_rb_bx = new_bx; s_rb_by = new_by; s_rb_bz = new_bz;
-      s_rb_valid = true;
-      s_rb_still = 0;
-      s_rb_stage = RB_STAGE_ROTATE;
-      s_rb_start_ms = sample64;
-      s_rb_ex = cur_ex; s_rb_ey = cur_ey; s_rb_ez = cur_ez;
-      s_rb_max_deg_x10 = drift_x10;
-      APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_LIGHT path_b_delay_cancel sens=%d drift10=%d",
-              s_raise_sens, drift_x10);
+      rb_cancel_and_reanchor(sample64, drift_x10, "delay");
     } else if (++s_rb_delay_n >= WRB_DELAY_SAMPLES) {
-      // 0.45 s settling gap complete -> open existing 0.40 s Stage 3 confirmation window
+      // 0.20 s settling gap complete -> open 0.40 s RTW Stage 3 confirmation window
       s_rb_stage = RB_STAGE_CONFIRM;
       s_rb_conf_n = 0;
       s_rb_conf_sumsq = 0;
     }
   } else if (s_rb_stage == RB_STAGE_CONFIRM) {
+    // Stage 3 (v0.1.25 RTW): 0.40 s window.
+    // Every tick must stay >= raise angle threshold AND <= 10 deg from plateau (else attempt cancelled, no veto).
+    // Tremor RMS excludes first 3 samples (60 ms arrival transient); 160 ms dead-still slice (< 10 mg) still vetoes.
     s_rb_ex = WRB_EMA_ALPHA * (double)x + (1.0 - WRB_EMA_ALPHA) * s_rb_ex;
     s_rb_ey = WRB_EMA_ALPHA * (double)y + (1.0 - WRB_EMA_ALPHA) * s_rb_ey;
     s_rb_ez = WRB_EMA_ALPHA * (double)z + (1.0 - WRB_EMA_ALPHA) * s_rb_ez;
     int th_x10 = vec_angle_x10_d(s_rb_ex, s_rb_ey, s_rb_ez,
                                  (double)s_rb_bx, (double)s_rb_by, (double)s_rb_bz);
     if (th_x10 > s_rb_max_deg_x10) s_rb_max_deg_x10 = th_x10;
+    int drift_x10 = vec_angle_x10_d(s_rb_ex, s_rb_ey, s_rb_ez, s_rb_px, s_rb_py, s_rb_pz);
 
-    if (vec_cos_angle(s_rb_bx, s_rb_by, s_rb_bz, x, y, z) > wrb_raise_cos()) {
+    if (drift_x10 > WRB_DELAY_DRIFT_X10) {
+      // Left plateau by > 10 deg mid-confirm (e.g. drop -> immediate re-raise): cancel & start fresh Stage 1
+      rb_cancel_and_reanchor(sample64, drift_x10, "confirm");
+    } else if (th_x10 < wrb_raise_deg_x10()) {
+      // Smoothed angle dipped below raise threshold mid-confirm: cancel attempt cleanly (no veto)
       rb_reset_confirm();
       s_rb_still = 0;
-    } else if (wj > WRB_SETTLE_JERK_MG) {
-      // Big bounce or renewed motion mid-window: return to Stage 2 plateau wait if still in 2 s window
-      if (sample64 > s_rb_start_ms + WRB_RAISE_WINDOW_MS) {
-        rb_reset_confirm();
-        s_rb_still = 0;
-      } else {
-        s_rb_stage = RB_STAGE_WAIT_END;
-        s_rb_wait_n = 0;
-        s_rb_plat_idx = 0;
-        s_rb_plat_n = 0;
-        s_rb_conf_n = 0;
-        s_rb_conf_sumsq = 0;
-      }
+      APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_LIGHT path_b_confirm_cancel sens=%d th10=%d",
+              s_raise_sens, th_x10);
     } else if (s_accel_has_prev2) {
       s_rb_conf_d2[s_rb_conf_n] = d2;
-      s_rb_conf_sumsq += (int64_t)d2 * d2;
+      if (s_rb_conf_n >= WRB_CONFIRM_SKIP) {
+        s_rb_conf_sumsq += (int64_t)d2 * d2;
+      }
       s_rb_conf_n++;
 
       // Dead-still sub-slice veto: any 160 ms (8-sample) slice with RMS < 10 mg -> veto!
@@ -3156,8 +3167,9 @@ static int step_smart_raise_light(int16_t x, int16_t y, int16_t z,
                 "SOLUNAR_LIGHT path_b_dead_veto sens=%d deg=%d n=%d slice_sumsq=%d",
                 s_raise_sens, max_deg, n_seen, (int)slice_sumsq);
       } else if (s_rb_conf_n >= WRB_CONFIRM_SAMPLES) {
-        // Full 0.40 s window passed without dead-still slice: check whole-window RMS >= 25 mg
-        int64_t thresh = (int64_t)WRB_CONFIRM_SAMPLES *
+        // Full 0.40 s window passed without dead-still slice: check post-skip (17-sample) RMS >= 25 mg
+        const int rms_n = WRB_CONFIRM_SAMPLES - WRB_CONFIRM_SKIP;
+        int64_t thresh = (int64_t)rms_n *
                          WRB_TREMOR_RMS_MG * WRB_TREMOR_RMS_MG;
         bool held = s_rb_conf_sumsq >= thresh;
         int64_t sumsq_val = s_rb_conf_sumsq;
