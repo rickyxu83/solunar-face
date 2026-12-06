@@ -6,7 +6,7 @@
   "keywords": ["pebble-app"],
   "name": "solunar-face",
   "private": true,
-  "version": "0.1.10",
+  "version": "0.1.11",
   "pebble": {
     "capabilities": ["configurable"],
     "displayName": "Solunar Cove",
@@ -41,19 +41,20 @@
       "AnimRate",
       "AnimTrigger",
       "DataRefresh",
-      "SmartRaiseLight"
+      "SmartRaiseLight",
+      "WeatherSource"
     ],
     "sdkVersion": "3",
     "targetPlatforms": ["emery", "gabbro"],
     "usesPermissions": [
       {
         "name": "Location",
-        "reason": "To compute sunrise/sunset and solunar fishing periods for your position.",
+        "reason": "To read Pebble weather plugins and compute sunrise/sunset and solunar fishing periods for your position.",
         "required": false
       },
       {
         "name": "Internet",
-        "reason": "To fetch current weather and barometric pressure from Open-Meteo.",
+        "reason": "To fetch barometric pressure and fallback weather from Open-Meteo.",
         "required": false
       }
     ],

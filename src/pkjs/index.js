@@ -2,11 +2,14 @@
  * Solunar watchface PKJS.
  *
  * Computes moon phase / sun times / solunar periods / score locally (see
- * solunar.js), and fetches pressure + current weather from Open-Meteo.
+ * solunar.js). Weather condition prefers Pebble's official Plugins API
+ * (`weather/location`) when available and enabled, falling back automatically
+ * to Open-Meteo when plugins are unavailable or disabled. Barometric pressure
+ * and 3-hour trend are fetched from Open-Meteo (not provided by weather/location).
  * Everything sent to the watch is really computed or fetched — never faked.
  *
- * If geolocation fails nothing is sent: the watch then keeps showing its last
- * cached data as stale ("--") instead of pretending.
+ * If geolocation fails nothing is sent for solunar/pressure: the watch keeps
+ * showing its last cached data as stale ("--") instead of pretending.
  */
 
 'use strict';
@@ -15,8 +18,24 @@ var Clay = require('@rebble/clay');
 var sol = require('./solunar');
 
 var DEFAULT_REFRESH_MIN = 30;
+var DEFAULT_WEATHER_SOURCE = 'auto'; // 'auto' (plugin first) | 'openmeteo'
+var PLUGIN_MAX_AGE_MS = 90 * 60 * 1000;
+
 var refreshTimer = null;
 var currentRefreshMin = DEFAULT_REFRESH_MIN;
+var currentWeatherSource = DEFAULT_WEATHER_SOURCE;
+var weatherPluginSub = null;
+var pluginWeather = {
+  valid: 0,
+  code: 0,
+  updatedAt: 0,
+  validUntilMs: 0,
+  pluginUuid: '',
+  condCode: '',
+  condText: '',
+  tempText: '',
+  windText: ''
+};
 
 function normalizeRefreshMin(v) {
   var n = parseInt(v, 10);
@@ -24,19 +43,32 @@ function normalizeRefreshMin(v) {
   return DEFAULT_REFRESH_MIN;
 }
 
-function loadSavedRefreshMin() {
+function normalizeWeatherSource(v) {
+  return (v === 'openmeteo') ? 'openmeteo' : DEFAULT_WEATHER_SOURCE;
+}
+
+function loadSavedSettings() {
+  var out = {
+    refreshMin: DEFAULT_REFRESH_MIN,
+    weatherSource: DEFAULT_WEATHER_SOURCE
+  };
   try {
     var raw = localStorage.getItem('clay-settings');
     if (raw) {
       var parsed = JSON.parse(raw);
-      if (parsed && parsed.DataRefresh !== undefined) {
-        return normalizeRefreshMin(parsed.DataRefresh);
+      if (parsed) {
+        if (parsed.DataRefresh !== undefined) {
+          out.refreshMin = normalizeRefreshMin(parsed.DataRefresh);
+        }
+        if (parsed.WeatherSource !== undefined) {
+          out.weatherSource = normalizeWeatherSource(parsed.WeatherSource);
+        }
       }
     }
   } catch (e) {
     // ignore storage errors
   }
-  return DEFAULT_REFRESH_MIN;
+  return out;
 }
 
 /* ------------------------------------------------------------------ Clay --- */
@@ -117,6 +149,17 @@ var clayConfig = [
           { label: '每 30 分钟（默认） / Every 30 min (Default)', value: '30' },
           { label: '每 60 分钟 / Every 60 min', value: '60' }
         ]
+      },
+      {
+        type: 'select',
+        messageKey: 'WeatherSource',
+        label: '天气来源 / Weather source',
+        description: '「自动」优先读取 Pebble 天气插件，不可用时自动回退 Open-Meteo；气压与 3 小时趋势由 Open-Meteo 补齐。 / Auto uses Pebble weather plugins first and falls back to Open-Meteo when unavailable; pressure & 3h trend always use Open-Meteo.',
+        defaultValue: 'auto',
+        options: [
+          { label: '自动（优先 Pebble 插件） / Auto (Plugin first)', value: 'auto' },
+          { label: '仅 Open-Meteo / Open-Meteo only', value: 'openmeteo' }
+        ]
       }
     ]
   },
@@ -128,17 +171,189 @@ var clayConfig = [
 
 var clay = new Clay(clayConfig);
 
-/* ---------------------------------------------------------- Open-Meteo --- */
+/* ---------------------------------------------------- Weather Mapping --- */
 
-// Map Open-Meteo weather_code to our tiny enum: 0 clear, 1 cloudy, 2 rain, 3 snow.
+// Watch weather enum:
+//   0 clear, 1 cloudy (partly cloudy), 2 rain, 3 snow,
+//   4 fog, 5 storm (thunderstorm), 6 overcast
+var WX_CLEAR    = 0;
+var WX_CLOUDY   = 1;
+var WX_RAIN     = 2;
+var WX_SNOW     = 3;
+var WX_FOG      = 4;
+var WX_STORM    = 5;
+var WX_OVERCAST = 6;
+
+// Map Open-Meteo WMO weather_code to our watch enum.
 function mapWeather(code) {
-  if (code === 0 || code === 1) return 0;
-  if (code === 2 || code === 3 || code === 45 || code === 48) return 1;
-  if ((code >= 51 && code <= 67) || (code >= 80 && code <= 82) ||
-      code >= 95) return 2;
-  if ((code >= 71 && code <= 77) || code === 85 || code === 86) return 3;
-  return 1;
+  if (code === 0 || code === 1) return WX_CLEAR;
+  if (code === 2) return WX_CLOUDY;
+  if (code === 3) return WX_OVERCAST;
+  if (code === 45 || code === 48) return WX_FOG;
+  if ((code >= 51 && code <= 67) || (code >= 80 && code <= 82)) return WX_RAIN;
+  if ((code >= 71 && code <= 77) || code === 85 || code === 86) return WX_SNOW;
+  if (code >= 95) return WX_STORM;
+  return WX_CLOUDY;
 }
+
+function propText(prop) {
+  if (!prop) return '';
+  if (prop.longText && typeof prop.longText.text === 'string' && prop.longText.text) {
+    return prop.longText.text;
+  }
+  if (prop.shortText && typeof prop.shortText.text === 'string' && prop.shortText.text) {
+    return prop.shortText.text;
+  }
+  return '';
+}
+
+function propShort(prop) {
+  if (!prop) return '';
+  if (prop.shortText && typeof prop.shortText.text === 'string' && prop.shortText.text) {
+    return prop.shortText.text;
+  }
+  if (prop.longText && typeof prop.longText.text === 'string' && prop.longText.text) {
+    return prop.longText.text;
+  }
+  if (prop.numericValue && prop.numericValue.value !== undefined) {
+    return String(prop.numericValue.value) + (prop.numericValue.unit || '');
+  }
+  return '';
+}
+
+// Map Pebble weather/location plugin condition_code + condition text onto our watch enum.
+// Checks descriptive `condition` text first for fog/thunder since Pebble's 9-value
+// `condition_code` collapses fog into `cloudy` and thunder into `heavy_rain`/`light_rain`.
+function mapPluginWeather(condCode, condText) {
+  var code = String(condCode || '').toLowerCase().trim();
+  var text = String(condText || '').toLowerCase().trim();
+
+  if (/thunder|storm|lightning|squall|tornado/.test(text)) {
+    return { code: WX_STORM, valid: 1 };
+  }
+  if (/fog|mist|haze|smoke|dust/.test(text)) {
+    return { code: WX_FOG, valid: 1 };
+  }
+
+  if (code === 'sun' || code === 'clear') return { code: WX_CLEAR, valid: 1 };
+  if (code === 'partly_cloudy') return { code: WX_CLOUDY, valid: 1 };
+  if (code === 'cloudy') return { code: WX_OVERCAST, valid: 1 };
+  if (code === 'light_rain' || code === 'heavy_rain') return { code: WX_RAIN, valid: 1 };
+  if (code === 'light_snow' || code === 'heavy_snow' || code === 'rain_and_snow') {
+    return { code: WX_SNOW, valid: 1 };
+  }
+  if (code === 'fog') return { code: WX_FOG, valid: 1 };
+  if (code === 'thunderstorm' || code === 'storm') return { code: WX_STORM, valid: 1 };
+
+  // Fallback text matching when condition_code is absent or 'unknown'
+  if (/snow|sleet|blizzard|flurr|freezing/.test(text)) return { code: WX_SNOW, valid: 1 };
+  if (/rain|drizzle|shower/.test(text)) return { code: WX_RAIN, valid: 1 };
+  if (/overcast/.test(text)) return { code: WX_OVERCAST, valid: 1 };
+  if (/partly|mostly|cloud/.test(text)) return { code: WX_CLOUDY, valid: 1 };
+  if (/clear|sun|fair/.test(text)) return { code: WX_CLEAR, valid: 1 };
+
+  return { code: WX_CLEAR, valid: 0 };
+}
+
+function isPluginWeatherFresh() {
+  if (currentWeatherSource !== 'auto') return false;
+  if (!pluginWeather.valid) return false;
+  var now = Date.now();
+  if (pluginWeather.validUntilMs && now < pluginWeather.validUntilMs + 10 * 60 * 1000) {
+    return true;
+  }
+  return (now - pluginWeather.updatedAt) < PLUGIN_MAX_AGE_MS;
+}
+
+function clearPluginWeather() {
+  pluginWeather.valid = 0;
+  pluginWeather.code = 0;
+  pluginWeather.updatedAt = 0;
+  pluginWeather.validUntilMs = 0;
+  pluginWeather.pluginUuid = '';
+  pluginWeather.condCode = '';
+  pluginWeather.condText = '';
+  pluginWeather.tempText = '';
+  pluginWeather.windText = '';
+}
+
+function unsubscribeWeatherPlugin() {
+  if (weatherPluginSub && typeof weatherPluginSub.unsubscribe === 'function') {
+    try {
+      weatherPluginSub.unsubscribe();
+    } catch (e) {
+      // ignore unsubscribe errors
+    }
+  }
+  weatherPluginSub = null;
+}
+
+function subscribeWeatherPlugin() {
+  unsubscribeWeatherPlugin();
+  if (currentWeatherSource !== 'auto') {
+    clearPluginWeather();
+    console.log('Solunar weather plugin skipped (source=openmeteo)');
+    return;
+  }
+  if (typeof Pebble === 'undefined' || typeof Pebble.subscribeToSource !== 'function') {
+    clearPluginWeather();
+    console.log('Solunar weather plugin unavailable (legacy app/env), using Open-Meteo fallback');
+    return;
+  }
+  try {
+    weatherPluginSub = Pebble.subscribeToSource({
+      category: 'weather',
+      item: 'location',
+      properties: ['name', 'condition_code', 'condition', 'temperature', 'wind_speed'],
+      onData: function(envelope) {
+        var instances = envelope && envelope.instances;
+        var loc = (instances && instances.length > 0) ? instances[0] : null;
+        var p = loc && loc.properties;
+        if (!p) {
+          console.log('Solunar plugin weather: empty instance, keeping fallback');
+          return;
+        }
+        var condCode = propShort(p.condition_code);
+        var condText = propText(p.condition);
+        var mapped = mapPluginWeather(condCode, condText);
+        if (!mapped.valid) {
+          console.log('Solunar plugin weather unknown (' + condCode + '/' + condText + '), keeping fallback');
+          return;
+        }
+        pluginWeather.valid = 1;
+        pluginWeather.code = mapped.code;
+        pluginWeather.updatedAt = Date.now();
+        pluginWeather.validUntilMs = (envelope && envelope.validUntilMs) || 0;
+        pluginWeather.pluginUuid = (envelope && envelope.pluginUuid) || '';
+        pluginWeather.condCode = condCode;
+        pluginWeather.condText = condText;
+        pluginWeather.tempText = propShort(p.temperature);
+        pluginWeather.windText = propShort(p.wind_speed);
+        console.log('Solunar plugin weather ok: code=' + mapped.code +
+                    ' (' + condCode + '/' + condText +
+                    (pluginWeather.tempText ? ', ' + pluginWeather.tempText : '') +
+                    (pluginWeather.windText ? ', ' + pluginWeather.windText : '') + ')');
+        if (currentWeatherSource === 'auto') {
+          sendDict({
+            WeatherCode: pluginWeather.code,
+            WeatherValid: 1
+          });
+        }
+      },
+      onError: function(err) {
+        var code = (err && err.code) ? err.code : String(err);
+        console.log('Solunar plugin weather error (' + code + '), Open-Meteo fallback active');
+        clearPluginWeather();
+      }
+    });
+    console.log('Solunar subscribed to Pebble plugin weather/location');
+  } catch (e) {
+    clearPluginWeather();
+    console.log('Solunar plugin subscribe exception, using Open-Meteo fallback: ' + e);
+  }
+}
+
+/* ---------------------------------------------------------- Open-Meteo --- */
 
 function fetchWeatherPressure(lat, lng, cb) {
   var url = 'https://api.open-meteo.com/v1/forecast?latitude=' +
@@ -208,17 +423,26 @@ function refresh() {
     var lng = pos.coords.longitude;
     var dict = sol.computeAll(new Date(), lat, lng);
     fetchWeatherPressure(lat, lng, function(wp) {
-      if (wp) {
+      var usePlugin = isPluginWeatherFresh();
+      if (usePlugin) {
+        dict.WeatherCode = pluginWeather.code;
+        dict.WeatherValid = 1;
+        console.log('Solunar weather_src=plugin code=' + dict.WeatherCode);
+      } else if (wp && wp.WeatherValid) {
         dict.WeatherCode = wp.WeatherCode;
-        dict.WeatherValid = wp.WeatherValid;
+        dict.WeatherValid = 1;
+        console.log('Solunar weather_src=openmeteo code=' + dict.WeatherCode);
+      } else {
+        // Fetch failed & no fresh plugin weather: watch treats as clear.
+        dict.WeatherCode = 0;
+        dict.WeatherValid = 0;
+      }
+      if (wp && wp.PressValid) {
         dict.PressHPaX10 = wp.PressHPaX10;
         dict.PressTrend = wp.PressTrend;
         dict.PressValid = wp.PressValid;
       } else {
-        // Fetch failed: keep weather unknown (watch treats as clear) and
-        // hide pressure entirely. No fake values.
-        dict.WeatherCode = 0;
-        dict.WeatherValid = 0;
+        // Pressure fetch failed: hide pressure entirely. No fake values.
         dict.PressHPaX10 = 0;
         dict.PressTrend = 0;
         dict.PressValid = 0;
@@ -254,12 +478,23 @@ Pebble.addEventListener('webviewclosed', function(e) {
         scheduleRefresh(nextMin);
       }
     }
+    if (settings && settings.WeatherSource && settings.WeatherSource.value !== undefined) {
+      var nextSrc = normalizeWeatherSource(settings.WeatherSource.value);
+      if (nextSrc !== currentWeatherSource) {
+        currentWeatherSource = nextSrc;
+        subscribeWeatherPlugin();
+        refresh();
+      }
+    }
   } catch (err) {
-    console.log('Solunar DataRefresh parse skipped: ' + err);
+    console.log('Solunar settings parse skipped: ' + err);
   }
 });
 
 Pebble.addEventListener('ready', function() {
+  var saved = loadSavedSettings();
+  currentWeatherSource = saved.weatherSource;
+  subscribeWeatherPlugin();
   refresh();
-  scheduleRefresh(loadSavedRefreshMin());
+  scheduleRefresh(saved.refreshMin);
 });

@@ -42,9 +42,31 @@ typedef struct {
   int32_t press_x10;
   int32_t press_trend;    // 0 steady, 1 up, 2 down
   int32_t press_valid;
-  int32_t weather;        // 0 clear, 1 cloudy, 2 rain, 3 snow
+  int32_t weather;        // 0 clear, 1 cloudy, 2 rain, 3 snow, 4 fog, 5 storm, 6 overcast
   int32_t weather_valid;
 } SolData;
+
+enum {
+  WX_CLEAR    = 0,
+  WX_CLOUDY   = 1,
+  WX_RAIN     = 2,
+  WX_SNOW     = 3,
+  WX_FOG      = 4,
+  WX_STORM    = 5,
+  WX_OVERCAST = 6
+};
+
+static bool wx_is_low_vis(int w) {
+  return (w == WX_RAIN || w == WX_SNOW || w == WX_FOG || w == WX_STORM);
+}
+
+static bool wx_hides_sun(int w) {
+  return (w != WX_CLEAR && w != WX_CLOUDY);
+}
+
+static bool wx_is_choppy(int w) {
+  return (w == WX_RAIN || w == WX_SNOW || w == WX_STORM);
+}
 
 #define PERSIST_INVERT          1
 #define PERSIST_PRESS           2
@@ -106,6 +128,7 @@ enum {
 #define WR_LIGHT_COOLDOWN_MS     3000  // 3 s cooldown between light triggers
 
 static SolData s_data;
+static bool s_weather_live = false;                 // live weather received in this session
 static bool s_invert = false;
 static bool s_show_press = true;
 static bool s_smart_light = false;                  // Smart Raise Light (default off)
@@ -585,12 +608,21 @@ static void draw_cloud(GContext *ctx, int x, int y, GColor hi, GColor mid, GColo
 // Distant rocky peninsula + working coastal pixel lighthouse on the right horizon.
 // Lantern lights up warm golden amber and casts a sweeping beam at Night / Dusk / Rain!
 static void draw_coast_and_lighthouse(GContext *ctx, int wl_y, DayPhase ph, int weather) {
-  bool lit = (ph == PH_NIGHT || ph == PH_DUSK || weather >= 2);
+  bool lit = (ph == PH_NIGHT || ph == PH_DUSK || wx_is_low_vis(weather));
   GColor mtn_far, mtn_near, rock_c, tower_hi, tower_stripe;
   if (ph == PH_NIGHT) {
     mtn_far = GColorOxfordBlue; mtn_near = GColorMidnightGreen;
     rock_c = GColorBlack; tower_hi = GColorLightGray; tower_stripe = GColorDarkCandyAppleRed;
-  } else if (weather >= 2) {
+  } else if (weather == WX_STORM) {
+    mtn_far = GColorOxfordBlue; mtn_near = GColorBlack;
+    rock_c = GColorBlack; tower_hi = GColorLightGray; tower_stripe = GColorDarkCandyAppleRed;
+  } else if (weather == WX_FOG) {
+    mtn_far = GColorLightGray; mtn_near = GColorCadetBlue;
+    rock_c = GColorDarkGray; tower_hi = GColorWhite; tower_stripe = GColorDarkCandyAppleRed;
+  } else if (weather == WX_OVERCAST) {
+    mtn_far = GColorDarkGray; mtn_near = GColorCadetBlue;
+    rock_c = GColorMidnightGreen; tower_hi = GColorLightGray; tower_stripe = GColorRed;
+  } else if (weather == WX_RAIN || weather == WX_SNOW) {
     mtn_far = GColorDarkGray; mtn_near = GColorMidnightGreen;
     rock_c = GColorOxfordBlue; tower_hi = GColorLightGray; tower_stripe = GColorDarkCandyAppleRed;
   } else if (ph == PH_DAWN || ph == PH_DUSK) {
@@ -908,7 +940,7 @@ static void draw_boat_and_angler(GContext *ctx, int bx, int wl_y,
                                  bool fresh) {
   int bob_dy = (s_frame % 2 == 0) ? 0 : 1;
   int by = wl_y + bob_dy; // hull waterline reference
-  bool lantern_on = (ph == PH_NIGHT || ph == PH_DUSK || weather >= 2);
+  bool lantern_on = (ph == PH_NIGHT || ph == PH_DUSK || wx_is_low_vis(weather));
   bool bent_rod = (ps == PERIOD_MAJOR);
 
   // ---- Bow lantern pole + warm glowing brass lantern (left bow of skiff) ----
@@ -991,7 +1023,9 @@ static void draw_boat_and_angler(GContext *ctx, int bx, int wl_y,
     if (ty < hy - 13) ty = hy - 13;
     if (ty > hy - 4)  ty = hy - 4;
     draw_bamboo_rod(ctx, hx, hy, tx, ty, true);
-    bool bright_sky = (ph == PH_DAY && weather < 2);
+    bool bright_sky = (ph == PH_DAY &&
+                       (weather == WX_CLEAR || weather == WX_CLOUDY ||
+                        weather == WX_OVERCAST || weather == WX_FOG));
     draw_taut_line(ctx, tx + 1, ty, fish_lx + 8, fish_ly + 1,
                    GColorWhite, bright_sky, GColorCadetBlue);
   } else {
@@ -1035,7 +1069,8 @@ static void draw_boat_and_angler(GContext *ctx, int bx, int wl_y,
 static void scene_update(Layer *layer, GContext *ctx) {
   bool fresh = data_fresh();
   DayPhase ph = day_phase();
-  int weather = (fresh && s_data.weather_valid) ? s_data.weather : 0;
+  int weather = ((fresh || s_weather_live) && s_data.weather_valid) ? s_data.weather : WX_CLEAR;
+  if (weather < WX_CLEAR || weather > WX_OVERCAST) weather = WX_CLEAR;
   int left_min = 0;
   PeriodState ps = fresh ? current_period(&left_min) : PERIOD_NONE;
   double age = fresh ? s_data.moon_age_x100 / 100.0 : moon_age_days(time(NULL));
@@ -1067,13 +1102,35 @@ static void scene_update(Layer *layer, GContext *ctx) {
   // ---- 3-tier warm dithered sky (0 .. wl_y) ----
   GColor sky_a, sky_b, sky_c;
   if (ph == PH_NIGHT) {
-    sky_a = GColorOxfordBlue;
-    sky_b = GColorImperialPurple;
-    sky_c = GColorPurple;
-  } else if (weather >= 2) {
+    if (weather == WX_STORM) {
+      sky_a = GColorBlack;
+      sky_b = GColorOxfordBlue;
+      sky_c = GColorImperialPurple;
+    } else if (weather == WX_FOG) {
+      sky_a = GColorOxfordBlue;
+      sky_b = GColorDarkGray;
+      sky_c = GColorCadetBlue;
+    } else {
+      sky_a = GColorOxfordBlue;
+      sky_b = GColorImperialPurple;
+      sky_c = GColorPurple;
+    }
+  } else if (weather == WX_STORM) {
+    sky_a = GColorBlack;
+    sky_b = GColorOxfordBlue;
+    sky_c = GColorDarkGray;
+  } else if (weather == WX_FOG) {
+    sky_a = GColorDarkGray;
+    sky_b = GColorCadetBlue;
+    sky_c = (ph == PH_DAWN || ph == PH_DUSK) ? GColorPastelYellow : GColorLightGray;
+  } else if (weather == WX_RAIN || weather == WX_SNOW) {
     sky_a = GColorOxfordBlue;
     sky_b = GColorMidnightGreen;
     sky_c = GColorCadetBlue;
+  } else if (weather == WX_OVERCAST && ph == PH_DAY) {
+    sky_a = GColorDarkGray;
+    sky_b = GColorCadetBlue;
+    sky_c = GColorLightGray;
   } else if (ph == PH_DAWN) {
     sky_a = GColorSunsetOrange;
     sky_b = GColorRajah;
@@ -1103,7 +1160,7 @@ static void scene_update(Layer *layer, GContext *ctx) {
   }
 
   // ---- twinkling stars (night) ----
-  if (ph == PH_NIGHT) {
+  if (ph == PH_NIGHT && weather != WX_FOG && weather != WX_STORM) {
     for (int i = 0; i < 20; i++) {
       int sx = hash1(i * 37 + 11) % W;
       int sy = hash1(i * 91 + 5) % (wl_y - 18);
@@ -1113,7 +1170,7 @@ static void scene_update(Layer *layer, GContext *ctx) {
   }
 
   // ---- sun / real moon in open upper sky (positioned clear of centered clock) ----
-  if (ph == PH_DAY && weather < 2) {
+  if (ph == PH_DAY && !wx_hides_sun(weather)) {
     double p = 0.5;
     if (fresh && s_data.sunset_min > s_data.sunrise_min) {
       int now = now_minutes();
@@ -1144,19 +1201,34 @@ static void scene_update(Layer *layer, GContext *ctx) {
   }
 
   // ---- volumetric pixel clouds ----
-  GColor cl_hi  = (weather >= 2) ? GColorLightGray : GColorWhite;
-  GColor cl_mid = (weather >= 2) ? GColorLightGray : GColorWhite;
-  GColor cl_sh  = (weather >= 2) ? GColorDarkGray  : GColorBabyBlueEyes;
+  GColor cl_hi, cl_mid, cl_sh;
+  if (weather == WX_STORM) {
+    cl_hi = GColorDarkGray; cl_mid = GColorDarkGray; cl_sh = GColorBlack;
+  } else if (weather == WX_FOG) {
+    cl_hi = GColorWhite; cl_mid = GColorLightGray; cl_sh = GColorDarkGray;
+  } else if (weather == WX_OVERCAST || weather == WX_RAIN || weather == WX_SNOW) {
+    cl_hi = GColorLightGray; cl_mid = GColorLightGray; cl_sh = GColorDarkGray;
+  } else {
+    cl_hi = GColorWhite; cl_mid = GColorWhite; cl_sh = GColorBabyBlueEyes;
+  }
   int cshift = (s_frame % 48) / 4;
-  if (weather == 0) {
+  if (weather == WX_CLEAR) {
 #if defined(PBL_RECT)
     draw_cloud(ctx, W - 46 - cshift, 44, cl_hi, cl_mid, cl_sh);
 #else
     draw_cloud(ctx, W - 76 - cshift / 2, 64, cl_hi, cl_mid, cl_sh);
 #endif
-  } else if (weather == 1) {
+  } else if (weather == WX_CLOUDY) {
     draw_cloud(ctx, 10 + cshift / 2, 46, cl_hi, cl_mid, cl_sh);
     draw_cloud(ctx, W - 44 - cshift, 42, cl_hi, cl_mid, cl_sh);
+  } else if (weather == WX_FOG) {
+    draw_cloud(ctx, 12 + cshift / 2, 46, cl_hi, cl_mid, cl_sh);
+    draw_cloud(ctx, W - 46 - cshift / 2, 44, cl_hi, cl_mid, cl_sh);
+  } else if (weather == WX_OVERCAST) {
+    draw_cloud(ctx, 6 + cshift / 3,   44, cl_hi, cl_mid, cl_sh);
+    draw_cloud(ctx, W / 2 - 26,       50, cl_hi, cl_mid, cl_sh);
+    draw_cloud(ctx, W / 2 + 6,        48, cl_hi, cl_mid, cl_sh);
+    draw_cloud(ctx, W - 38 - cshift / 3, 42, cl_hi, cl_mid, cl_sh);
   } else {
     draw_cloud(ctx, 8,          46, cl_hi, cl_mid, cl_sh);
     draw_cloud(ctx, W / 2 - 14, 52, cl_hi, cl_mid, cl_sh);
@@ -1173,7 +1245,22 @@ static void scene_update(Layer *layer, GContext *ctx) {
     w_top   = GColorDukeBlue;   w_mid  = GColorOxfordBlue; w_deep = GColorBlack;
     sand_hi = GColorDarkGray;   sand_dk= GColorOxfordBlue;
     kelp_c  = GColorMidnightGreen; kelp_hi = GColorDarkGreen;
-  } else if (weather >= 2) {
+  } else if (weather == WX_STORM) {
+    w_foam  = GColorWhite;      w_hi   = GColorLightGray;
+    w_top   = GColorOxfordBlue; w_mid  = GColorOxfordBlue; w_deep = GColorBlack;
+    sand_hi = GColorDarkGray;   sand_dk= GColorOxfordBlue;
+    kelp_c  = GColorMidnightGreen; kelp_hi = GColorDarkGreen;
+  } else if (weather == WX_FOG) {
+    w_foam  = GColorWhite;      w_hi   = GColorLightGray;
+    w_top   = GColorCadetBlue;  w_mid  = GColorMidnightGreen; w_deep = GColorOxfordBlue;
+    sand_hi = GColorWindsorTan; sand_dk= GColorBulgarianRose;
+    kelp_c  = GColorDarkGreen;  kelp_hi= GColorMayGreen;
+  } else if (weather == WX_OVERCAST && ph == PH_DAY) {
+    w_foam  = GColorWhite;      w_hi   = GColorBabyBlueEyes;
+    w_top   = GColorCadetBlue;  w_mid  = GColorCobaltBlue; w_deep = GColorOxfordBlue;
+    sand_hi = GColorRajah;      sand_dk= GColorWindsorTan;
+    kelp_c  = GColorDarkGreen;  kelp_hi= GColorMayGreen;
+  } else if (weather == WX_RAIN || weather == WX_SNOW) {
     w_foam  = GColorWhite;      w_hi   = GColorCeleste;
     w_top   = GColorCadetBlue;  w_mid  = GColorMidnightGreen; w_deep = GColorOxfordBlue;
     sand_hi = GColorWindsorTan; sand_dk= GColorBulgarianRose;
@@ -1208,7 +1295,7 @@ static void scene_update(Layer *layer, GContext *ctx) {
   }
 
   // Diagonal shimmering underwater light shafts (sunbeams in day, moonbeams at night)
-  if (weather < 2) {
+  if (!wx_hides_sun(weather)) {
     int ray_bases[3] = { W * 28 / 100, W * 58 / 100, W * 82 / 100 };
     for (int r = 0; r < 3; r++) {
       for (int dy = 3; dy < water_h - 14; dy += 3) {
@@ -1255,13 +1342,13 @@ static void scene_update(Layer *layer, GContext *ctx) {
     int p = ((x / 6) + s_frame) % 3;
     if (p != 2) px_rect(ctx, x, wl_y, 3, 1, w_foam);
   }
-  int rstep = (weather >= 2) ? 10 : 16;
+  int rstep = wx_is_choppy(weather) ? 10 : 16;
   for (int ry = wl_y + 6; ry < SCENE_H - 14; ry += 8) {
     GColor rc = (ry < wy1) ? w_hi : (ry < wy2) ? w_top : w_mid;
     int off = (((ry - wl_y) / 8) * 5 + s_frame * 2) % rstep;
     for (int x = 4 + off; x < W - 4; x += rstep) {
       px_rect(ctx, x, ry, (ry < wy1) ? 5 : 4, 1, rc);
-      if (weather >= 2 && ry < wy1 && ((x + ry) % 2 == 0)) {
+      if (wx_is_choppy(weather) && ry < wy1 && ((x + ry) % 2 == 0)) {
         px_rect(ctx, x - 1, ry + 1, 7, 1, w_foam);
       }
     }
@@ -1381,16 +1468,57 @@ static void scene_update(Layer *layer, GContext *ctx) {
     }
   }
 
-  // ---- rain / snow weather overlay ----
-  if (weather == 2 || weather == 3) {
-    for (int i = 0; i < 26; i++) {
+  // ---- rain / snow / fog / thunderstorm atmospheric overlays ----
+  if (weather == WX_RAIN || weather == WX_SNOW || weather == WX_STORM) {
+    int count = (weather == WX_STORM) ? 38 : 26;
+    for (int i = 0; i < count; i++) {
       int x = (hash1(i * 53) + s_frame * 7) % W;
       int y = (hash1(i * 97) + s_frame * 29) % wl_y;
-      if (weather == 3) {
+      if (weather == WX_SNOW) {
         px_rect(ctx, x, y, 2, 2, GColorWhite);
       } else {
         px_rect(ctx, x, y, 1, 2, GColorWhite);
         px_rect(ctx, x - 1, y + 2, 1, 2, GColorCeleste);
+      }
+    }
+    // Crisp pixel zigzag lightning bolt dropping from center thundercloud into open sky
+    if (weather == WX_STORM && (s_frame % 3 != 2)) {
+#if defined(PBL_RECT)
+      int bx0 = 104;
+      int by0 = 62;
+#else
+      int bx0 = 132;
+      int by0 = 62;
+#endif
+      // Upper stroke down-left, jog right, lower strike down-left
+      for (int s = 0; s < 9; s++) {
+        px_rect(ctx, bx0 - s / 2,     by0 + s, 3, 1, GColorYellow);
+        px_rect(ctx, bx0 - s / 2 + 1, by0 + s, 1, 1, GColorWhite);
+      }
+      px_rect(ctx, bx0 - 4, by0 + 9, 8, 2, GColorYellow);
+      px_rect(ctx, bx0 - 3, by0 + 9, 6, 1, GColorWhite);
+      for (int s = 0; s < 11; s++) {
+        px_rect(ctx, bx0 + 2 - s / 2,     by0 + 11 + s, 2, 1, GColorYellow);
+        px_rect(ctx, bx0 + 2 - s / 2,     by0 + 11 + s, 1, 1, GColorWhite);
+      }
+    }
+  } else if (weather == WX_FOG) {
+    // Rolling translucent coastal sea-mist bands across hills & waterline
+    int band_ys[4] = { wl_y - 25, wl_y - 16, wl_y - 7, wl_y + 2 };
+    int fog_shift = (s_frame * 2) % 16;
+    for (int b = 0; b < 4; b++) {
+      int by = band_ys[b];
+      if (by < 44) continue;
+      int bh = (b == 2) ? 4 : 3;
+      for (int dy = 0; dy < bh; dy++) {
+        int y = by + dy;
+        for (int x = (dy & 1) * 2; x < W; x += 4) {
+          // Soft drifting fog patches with natural wispy gaps
+          int seg = ((x + fog_shift + b * 19) / 14) & 3;
+          if (seg == 3 && dy != 1) continue;
+          GColor fc = ((b + dy) % 2 == 0) ? GColorWhite : GColorLightGray;
+          px_rect(ctx, x, y, 2, 1, fc);
+        }
       }
     }
   }
@@ -2301,7 +2429,11 @@ static void inbox(DictionaryIterator *it, void *ctx) {
   GETI(MESSAGE_KEY_PressTrend, press_trend)
   GETI(MESSAGE_KEY_PressValid, press_valid)
   GETI(MESSAGE_KEY_WeatherCode, weather)
-  GETI(MESSAGE_KEY_WeatherValid, weather_valid)
+  if ((t = dict_find(it, MESSAGE_KEY_WeatherValid))) {
+    s_data.weather_valid = t->value->int32;
+    s_weather_live = (s_data.weather_valid != 0);
+    got_data = true;
+  }
 #undef GETI
   if (got_data) persist_write_data(PERSIST_DATA, &s_data, sizeof(s_data));
   if (anim_changed) {
