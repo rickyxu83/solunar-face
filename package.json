@@ -6,7 +6,7 @@
   "keywords": ["pebble-app"],
   "name": "solunar-face",
   "private": true,
-  "version": "0.1.7",
+  "version": "0.1.8",
   "pebble": {
     "capabilities": ["configurable"],
     "displayName": "Solunar Cove",
@@ -40,7 +40,8 @@
       "WeatherValid",
       "AnimRate",
       "AnimTrigger",
-      "DataRefresh"
+      "DataRefresh",
+      "SmartRaiseLight"
     ],
     "sdkVersion": "3",
     "targetPlatforms": ["emery", "gabbro"],

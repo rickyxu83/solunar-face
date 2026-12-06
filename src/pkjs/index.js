@@ -66,6 +66,12 @@ var clayConfig = [
         label: '气压显示 / Show pressure',
         description: '在详情页显示气压与近 3 小时趋势（获取失败时自动隐藏）。 / Show barometric pressure and 3h trend on the detail page (hidden automatically when fetch fails).',
         defaultValue: true
+      },
+      {
+        type: 'toggle',
+        messageKey: 'SmartRaiseLight',
+        label: '智能抬腕亮屏 / Smart Raise Light',
+        defaultValue: false
       }
     ]
   },
