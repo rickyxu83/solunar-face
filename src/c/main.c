@@ -129,8 +129,8 @@ enum {
 //   exit/re-arm >= 38/45/52 deg -> enter <= 24/30/36 deg -> settle 120/120/80 ms (anchor dev <= 200 mg).
 // Path B (secondary, lying down; disabled in Conservative tier):
 //   relative rotation vs a still-window-refreshed baseline (8 samples, L1 drift <= 40 mg,
-//   outside viewing pose only) that freezes on rotation start: >= 30/22 deg within 2 s,
-//   0.44 s settle (22 samples) + hand-tremor RMS >= 25 mg (palm flat on bed adopts baseline).
+//   outside viewing pose only) that freezes on rotation start: >= 24/22 deg within 2 s,
+//   0.36 s settle (18 samples) + hand-tremor RMS >= 25 mg (palm flat on bed adopts baseline).
 // Deep-sleep pause: while Pebble Health reports HealthActivityRestfulSleep, accel sampling
 //   is fully unsubscribed; restored cleanly on wake.
 // Calls light_enable_interaction() only; NEVER calls light_enable(false).
@@ -145,7 +145,7 @@ enum {
 #define WRB_REFILL_DRIFT_MG     40
 #define WRB_RAISE_WINDOW_MS   2000
 #define WRB_SETTLE_JERK_MG     200
-#define WRB_TREMOR_SAMPLES      22   // ~0.44s at 50Hz
+#define WRB_TREMOR_SAMPLES      18   // ~0.36s at 50Hz (v0.1.20: 0.44s -> ~0.35s)
 #define WRB_TREMOR_RMS_MG       25
 
 static SolData s_data;
@@ -201,7 +201,7 @@ static double wra_exit_cos(void) {
 }
 
 static double wrb_raise_cos(void) {
-  static const double v[3] = { 0.866, 0.866, 0.927 }; // (B off) / 30 / 22 deg
+  static const double v[3] = { 0.866, 0.9135, 0.927 }; // (B off) / 24 / 22 deg
   return v[s_raise_sens];
 }
 
@@ -2681,7 +2681,41 @@ static void register_bezel_tap(uint64_t ts_ms, uint64_t onset_ms, const char *sr
   toggle_detail_page(src);
 }
 
-// Dual-path Smart Raise Light step (verbatim Suunto Core Like v0.9.28 logic).
+// Single Smart Raise Light arbitration point (v0.1.20):
+// Both Path A (path=0) and Path B (path=1) submit trigger candidates here.
+// Enforces global cross-A/B cooldown (s_last_light_ms / wr_cooldown_ms()),
+// consumes the competing path's in-flight state for the same raise so one
+// gesture never logs A->B or B->B duplicates, and executes light + diag once.
+static bool try_fire_smart_light(int path, uint64_t sample64, int16_t z, int meta) {
+  if (!smart_light_can_fire(sample64)) {
+    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_LIGHT cooldown_skip path=%c sens=%d",
+            path == 0 ? 'A' : 'B', s_raise_sens);
+    return false;
+  }
+
+  s_last_light_ms = sample64;
+  s_pa_armed = false;
+  s_pa_settle = 0;
+  s_rb_active = false;
+  s_rb_still = 0;
+  s_rb_settle = 0;
+  s_rb_valid = false;
+
+  diag_record_light(path);
+  light_enable_interaction();
+  if (path == 0) {
+    APP_LOG(APP_LOG_LEVEL_INFO,
+            "SOLUNAR_LIGHT trigger path=A sens=%d z=%d cos1000=%d",
+            s_raise_sens, (int)z, meta);
+  } else {
+    APP_LOG(APP_LOG_LEVEL_INFO,
+            "SOLUNAR_LIGHT trigger path=B sens=%d sumsq=%d",
+            s_raise_sens, meta);
+  }
+  return true;
+}
+
+// Dual-path Smart Raise Light step (Suunto Core Like v0.9.28 + v0.1.19/0.1.20 tuning).
 // Returns 0 (no trigger), 1 (Path A lit), or 2 (Path B lit).
 static int step_smart_raise_light(int16_t x, int16_t y, int16_t z,
                                   int wj, uint64_t sample64) {
@@ -2720,16 +2754,8 @@ static int step_smart_raise_light(int16_t x, int16_t y, int16_t z,
       } else if (++s_pa_settle >= wra_settle_samples()) {
         s_pa_armed = false;
         s_pa_settle = 0;
-        if (smart_light_can_fire(sample64)) {
-          s_last_light_ms = sample64;
-          diag_record_light(0);
-          light_enable_interaction();
+        if (try_fire_smart_light(0, sample64, z, (int)(pa_cos * 1000.0))) {
           lit_path = 1;
-          APP_LOG(APP_LOG_LEVEL_INFO,
-                  "SOLUNAR_LIGHT trigger path=A sens=%d z=%d cos1000=%d",
-                  s_raise_sens, (int)z, (int)(pa_cos * 1000.0));
-        } else {
-          APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_LIGHT cooldown_skip path=A sens=%d", s_raise_sens);
         }
       }
     }
@@ -2780,7 +2806,7 @@ static int step_smart_raise_light(int16_t x, int16_t y, int16_t z,
       if (wj <= WRB_SETTLE_JERK_MG) {
         if (++s_rb_settle >= WRB_TREMOR_SAMPLES &&
             s_d2_count >= WRB_TREMOR_SAMPLES) {
-          // ~0.44s settled at the new pose: hand-tremor check (RTW-style)
+          // ~0.36s settled at the new pose: hand-tremor check (RTW-style)
           int64_t thresh = (int64_t)WRB_TREMOR_SAMPLES *
                            WRB_TREMOR_RMS_MG * WRB_TREMOR_RMS_MG;
           bool held = s_d2_sumsq >= thresh;
@@ -2790,21 +2816,13 @@ static int step_smart_raise_light(int16_t x, int16_t y, int16_t z,
           s_rb_settle = 0;
           if (held) {
             // hand held in the air: genuine raise-to-view
-            if (smart_light_can_fire(sample64)) {
-              s_last_light_ms = sample64;
+            if (try_fire_smart_light(1, sample64, z, (int)s_d2_sumsq)) {
               s_b_viewing = true;
               s_b_vx = nx; s_b_vy = ny; s_b_vz = nz;
               s_b_away_cnt = 0;
               s_last_view_ms = sample64;
               sync_detail_auto_exit("path_b_view");
-              diag_record_light(1);
-              light_enable_interaction();
               lit_path = 2;
-              APP_LOG(APP_LOG_LEVEL_INFO,
-                      "SOLUNAR_LIGHT trigger path=B sens=%d sumsq=%d",
-                      s_raise_sens, (int)s_d2_sumsq);
-            } else {
-              APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_LIGHT cooldown_skip path=B sens=%d", s_raise_sens);
             }
           } else {
             // palm resting face-up on the bed: too still to be held.
