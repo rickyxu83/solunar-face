@@ -157,10 +157,11 @@ var I18N = {
       "none": "（暂无记录）",
       "updated": "数据更新于 {t}",
       "lastTrig": "最近触发矢量：{v}",
-      "lastVeto": "最近 B 否决：{v}",
+      "lastVeto": "最近否决：{v}",
       "vetoDead": "死静止",
       "vetoTimeout": "超时",
-      "vetoLowRms": "微颤不足"
+      "vetoLowRms": "微颤不足",
+      "vetoTransit": "过境"
     }
   },
   "zh-TW": {
@@ -255,10 +256,11 @@ var I18N = {
       "none": "（暫無記錄）",
       "updated": "資料更新於 {t}",
       "lastTrig": "最近觸發矢量：{v}",
-      "lastVeto": "最近 B 否決：{v}",
+      "lastVeto": "最近否決：{v}",
       "vetoDead": "死靜止",
       "vetoTimeout": "逾時",
-      "vetoLowRms": "微顫不足"
+      "vetoLowRms": "微顫不足",
+      "vetoTransit": "過境"
     }
   },
   "en": {
@@ -353,10 +355,11 @@ var I18N = {
       "none": "(none yet)",
       "updated": "Data updated at {t}",
       "lastTrig": "Last trigger: {v}",
-      "lastVeto": "Last B veto: {v}",
+      "lastVeto": "Last veto: {v}",
       "vetoDead": "Dead-still",
       "vetoTimeout": "Timeout",
-      "vetoLowRms": "Low tremor"
+      "vetoLowRms": "Low tremor",
+      "vetoTransit": "Transit"
     }
   },
   "ja": {
@@ -451,10 +454,11 @@ var I18N = {
       "none": "（記録なし）",
       "updated": "データ更新 {t}",
       "lastTrig": "直近の点灯ベクトル：{v}",
-      "lastVeto": "直近のB却下：{v}",
+      "lastVeto": "直近の却下：{v}",
       "vetoDead": "完全静止",
       "vetoTimeout": "タイムアウト",
-      "vetoLowRms": "微振動不足"
+      "vetoLowRms": "微振動不足",
+      "vetoTransit": "通過"
     }
   },
   "ko": {
@@ -549,10 +553,11 @@ var I18N = {
       "none": "(기록 없음)",
       "updated": "데이터 업데이트 {t}",
       "lastTrig": "최근 점등 벡터: {v}",
-      "lastVeto": "최근 B 거부: {v}",
+      "lastVeto": "최근 거부: {v}",
       "vetoDead": "완전 정지",
       "vetoTimeout": "시간 초과",
-      "vetoLowRms": "미세 떨림 부족"
+      "vetoLowRms": "미세 떨림 부족",
+      "vetoTransit": "통과"
     }
   },
   "de": {
@@ -647,10 +652,11 @@ var I18N = {
       "none": "(noch keine)",
       "updated": "Datenstand {t}",
       "lastTrig": "Letzter Auslöser: {v}",
-      "lastVeto": "Letztes B-Veto: {v}",
+      "lastVeto": "Letztes Veto: {v}",
       "vetoDead": "Stillstand",
       "vetoTimeout": "Zeitlimit",
-      "vetoLowRms": "Wenig Zittern"
+      "vetoLowRms": "Wenig Zittern",
+      "vetoTransit": "Durchgang"
     }
   },
   "fr": {
@@ -745,10 +751,11 @@ var I18N = {
       "none": "(aucune)",
       "updated": "Données mises à jour à {t}",
       "lastTrig": "Dernier déclenchement : {v}",
-      "lastVeto": "Dernier veto B : {v}",
+      "lastVeto": "Dernier veto : {v}",
       "vetoDead": "Immobile",
       "vetoTimeout": "Délai dépassé",
-      "vetoLowRms": "Tremblement faible"
+      "vetoLowRms": "Tremblement faible",
+      "vetoTransit": "Passage"
     }
   },
   "es": {
@@ -843,10 +850,11 @@ var I18N = {
       "none": "(ninguna)",
       "updated": "Datos actualizados a las {t}",
       "lastTrig": "Último disparo: {v}",
-      "lastVeto": "Último veto B: {v}",
+      "lastVeto": "Último veto: {v}",
       "vetoDead": "Quieto",
       "vetoTimeout": "Tiempo agotado",
-      "vetoLowRms": "Temblor bajo"
+      "vetoLowRms": "Temblor bajo",
+      "vetoTransit": "Tránsito"
     }
   },
   "it": {
@@ -941,10 +949,11 @@ var I18N = {
       "none": "(nessuna)",
       "updated": "Dati aggiornati alle {t}",
       "lastTrig": "Ultimo avvio: {v}",
-      "lastVeto": "Ultimo veto B: {v}",
+      "lastVeto": "Ultimo veto: {v}",
       "vetoDead": "Fermo",
       "vetoTimeout": "Timeout",
-      "vetoLowRms": "Tremore basso"
+      "vetoLowRms": "Tremore basso",
+      "vetoTransit": "Transito"
     }
   },
   "pt": {
@@ -1039,10 +1048,11 @@ var I18N = {
       "none": "(nenhuma)",
       "updated": "Dados atualizados às {t}",
       "lastTrig": "Último disparo: {v}",
-      "lastVeto": "Último veto B: {v}",
+      "lastVeto": "Último veto: {v}",
       "vetoDead": "Imóvel",
       "vetoTimeout": "Tempo esgotado",
-      "vetoLowRms": "Tremor baixo"
+      "vetoLowRms": "Tremor baixo",
+      "vetoTransit": "Trânsito"
     }
   },
   "nl": {
@@ -1137,10 +1147,11 @@ var I18N = {
       "none": "(nog geen)",
       "updated": "Gegevens bijgewerkt om {t}",
       "lastTrig": "Laatste trigger: {v}",
-      "lastVeto": "Laatste B-veto: {v}",
+      "lastVeto": "Laatste veto: {v}",
       "vetoDead": "Stilstand",
       "vetoTimeout": "Time-out",
-      "vetoLowRms": "Weinig trilling"
+      "vetoLowRms": "Weinig trilling",
+      "vetoTransit": "Doorgang"
     }
   },
   "ru": {
@@ -1235,10 +1246,11 @@ var I18N = {
       "none": "(пока нет)",
       "updated": "Данные обновлены в {t}",
       "lastTrig": "Последний запуск: {v}",
-      "lastVeto": "Последний отказ B: {v}",
+      "lastVeto": "Последний отказ: {v}",
       "vetoDead": "Неподвижно",
       "vetoTimeout": "Таймаут",
-      "vetoLowRms": "Слабая дрожь"
+      "vetoLowRms": "Слабая дрожь",
+      "vetoTransit": "Проход"
     }
   },
   "fi": {
@@ -1333,10 +1345,11 @@ var I18N = {
       "none": "(ei vielä)",
       "updated": "Tiedot päivitetty {t}",
       "lastTrig": "Viimeisin laukaisu: {v}",
-      "lastVeto": "Viimeisin B-esto: {v}",
+      "lastVeto": "Viimeisin esto: {v}",
       "vetoDead": "Paikallaan",
       "vetoTimeout": "Aikakatkaisu",
-      "vetoLowRms": "Heikko tärinä"
+      "vetoLowRms": "Heikko tärinä",
+      "vetoTransit": "Ohitus"
     }
   },
   "pl": {
@@ -1431,10 +1444,11 @@ var I18N = {
       "none": "(brak)",
       "updated": "Dane zaktualizowano o {t}",
       "lastTrig": "Ostatni wyzwalacz: {v}",
-      "lastVeto": "Ostatnie weto B: {v}",
+      "lastVeto": "Ostatnie weto: {v}",
       "vetoDead": "Bezruch",
       "vetoTimeout": "Limit czasu",
-      "vetoLowRms": "Słabe drżenie"
+      "vetoLowRms": "Słabe drżenie",
+      "vetoTransit": "Przelot"
     }
   }
 };
