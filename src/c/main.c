@@ -808,6 +808,66 @@ static void draw_bubble(GContext *ctx, int x, int y, const char *s, GColor bg) {
   draw_px_plain(ctx, x + (bw - tw) / 2, y + 4, s, 1, ink());
 }
 
+// Smooth 1px-thin pixel-art cubic Bezier bamboo fishing rod (tapered highlight +
+// continuous spine, no midpoint peak or highlight break).
+static void draw_bamboo_rod(GContext *ctx, int hx, int hy, int tx, int ty, bool bent_rod) {
+  double p0x = (double)hx, p0y = (double)hy;
+  double p1x, p1y, p2x, p2y;
+  double p3x = (double)tx, p3y = (double)ty;
+  int hi_pct;
+  if (bent_rod) {
+    // Smooth cantilever arch bending naturally toward the leaping fish / bobber
+    p1x = p0x + 15.0; p1y = p0y - 13.5;
+    p2x = p0x + 38.0; p2y = p0y - 15.8;
+    hi_pct = 80;
+  } else {
+    // Gentle continuous resting bamboo curve with unbroken highlight taper
+    p1x = p0x + 16.0; p1y = p0y - 7.0;
+    p2x = p0x + 32.0; p2y = p0y - 12.8;
+    hi_pct = 84;
+  }
+
+  int16_t rx[96], ry[96];
+  int n = 0;
+  const int steps = 160;
+  for (int i = 0; i <= steps; i++) {
+    double t = (double)i / (double)steps;
+    double u = 1.0 - t;
+    double u2 = u * u, t2 = t * t;
+    double fx = u2 * u * p0x + 3.0 * u2 * t * p1x + 3.0 * u * t2 * p2x + t2 * t * p3x;
+    double fy = u2 * u * p0y + 3.0 * u2 * t * p1y + 3.0 * u * t2 * p2y + t2 * t * p3y;
+    int16_t ix = (int16_t)(fx >= 0.0 ? (fx + 0.5) : (fx - 0.5));
+    int16_t iy = (int16_t)(fy >= 0.0 ? (fy + 0.5) : (fy - 0.5));
+    if (n > 0 && rx[n - 1] == ix && ry[n - 1] == iy) continue;
+    if (n < 96) {
+      rx[n] = ix;
+      ry[n] = iy;
+      n++;
+    }
+    // Collapse redundant orthogonal L-corners for a crisp 8-connected 1px curve
+    while (n >= 3) {
+      int dx = abs((int)rx[n - 1] - (int)rx[n - 3]);
+      int dy = abs((int)ry[n - 1] - (int)ry[n - 3]);
+      if (dx <= 1 && dy <= 1) {
+        rx[n - 2] = rx[n - 1];
+        ry[n - 2] = ry[n - 1];
+        n--;
+      } else {
+        break;
+      }
+    }
+  }
+
+  int hi_end = (n * hi_pct) / 100;
+  for (int i = 0; i < hi_end; i++) {
+    px_rect(ctx, rx[i], ry[i] - 1, 1, 1, GColorChromeYellow);
+  }
+  for (int i = 0; i < n; i++) {
+    px_rect(ctx, rx[i], ry[i], 1, 1, GColorWindsorTan);
+  }
+  px_rect(ctx, tx - 1, ty - 1, 2, 2, GColorPastelYellow);
+}
+
 // Cozy rocking wooden fishing skiff + glowing bow lantern + detailed straw-hat angler
 // + graceful curved bamboo rod + bobber & submerged baited hook!
 static void draw_boat_and_angler(GContext *ctx, int bx, int wl_y,
@@ -888,22 +948,8 @@ static void draw_boat_and_angler(GContext *ctx, int bx, int wl_y,
   // ---- Bamboo fishing rod + line + bobber + submerged baited hook ----
   int hx = ax + 16, hy = ay + 10;
   int tx = bx + 84;
-  int mx = (hx + tx) / 2;
-  int my, ty;
-  if (bent_rod) {
-    // Dramatic taut curve during Major strike!
-    my = ay - 4;
-    ty = ay + 11;
-  } else {
-    my = ay + 1;
-    ty = ay - 7;
-  }
-  graphics_context_set_stroke_color(ctx, GColorWindsorTan);
-  graphics_draw_line(ctx, GPoint(hx, hy), GPoint(mx, my));
-  graphics_draw_line(ctx, GPoint(mx, my), GPoint(tx, ty));
-  graphics_context_set_stroke_color(ctx, GColorChromeYellow);
-  graphics_draw_line(ctx, GPoint(hx, hy - 1), GPoint(mx, my - 1));
-  px_rect(ctx, tx - 1, ty - 1, 2, 2, GColorPastelYellow);
+  int ty = bent_rod ? (ay + 11) : (ay - 7);
+  draw_bamboo_rod(ctx, hx, hy, tx, ty, bent_rod);
 
   int bob_x = tx + (bent_rod ? 4 : 2);
   int bob_y = wl_y + (bent_rod ? 2 : 0);
