@@ -361,7 +361,8 @@ function customClayFn() {
         var vp = String(snap.lastVeto).split(',');
         if (vp.length >= 4) {
           var vr = vp[0] === '1' ? dg('vetoDead') : (vp[0] === '2' ? dg('vetoTimeout') : dg('vetoLowRms'));
-          vetoVal = vr + ' · (' + vp[1] + ', ' + vp[2] + ', ' + vp[3] + ')';
+          var degPart = (snap.lastVetoDeg && snap.lastVetoDeg > 0) ? (' · ' + snap.lastVetoDeg + '°') : '';
+          vetoVal = vr + degPart + ' · (' + vp[1] + ', ' + vp[2] + ', ' + vp[3] + ')';
         }
       }
       line(fillT(dg('lastVeto'), { v: vetoVal }));
@@ -859,6 +860,7 @@ Pebble.addEventListener('appmessage', function(e) {
       events: p.DiagEvents || '',
       lastTrig: p.DiagLastTrig || '',
       lastVeto: p.DiagLastVeto || '',
+      lastVetoDeg: p.DiagLastVetoDeg || 0,
       fetchedAt: Date.now()
     };
     try { localStorage.setItem('diag-snapshot', JSON.stringify(diagSnapshot)); } catch (e2) {}
