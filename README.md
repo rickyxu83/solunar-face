@@ -124,3 +124,25 @@ Major 时段以月球中天为中心（约 ±1 小时），Minor 时段在月升
 | `moon_illumination` | `numericValue`, `shortText` | `numericValue: { value: 84, unit: "%", min: 0, max: 100 }`, `shortText: { text: "84%" }` | 当前月相照亮百分比（0–100%） |
 
 第三方消费端通过 `Pebble.subscribeToSource({ category: 'fishing', item: 'activity', ... })`（需在 `usesPermissions` 中声明 `Location`）即可接入，完整代码见上方英文示例。
+
+---
+
+## Animations / 动画演示
+
+| Day · Major leap / 白天 · Major 鱼跃 | Night · lighthouse beam / 夜晚 · 灯塔光束 |
+| :---: | :---: |
+| ![Day · Major leap](screenshots/anim/01-day-clear-major-leap@2x.gif) | ![Night · lighthouse beam](screenshots/anim/02-night-clear-major-lighthouse@2x.gif) |
+
+| Dusk fog / 黄昏雾 | Rain · Minor / 白天雨 · Minor |
+| :---: | :---: |
+| ![Dusk fog](screenshots/anim/03-dusk-fog-calm@2x.gif) | ![Rain · Minor](screenshots/anim/04-day-rain-minor@2x.gif) |
+
+| Snow / 夜晚雪 | Thunderstorm / 夜晚雷暴 |
+| :---: | :---: |
+| ![Snow](screenshots/anim/05-night-snow-calm@2x.gif) | ![Thunderstorm](screenshots/anim/06-night-storm-calm@2x.gif) |
+
+---
+
+**A Vibe Coding work, built entirely through AI agents.**
+
+**Vibe Coding 作品，全程由 AI agent 构建。**
