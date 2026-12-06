@@ -431,7 +431,20 @@ function refresh() {
   navigator.geolocation.getCurrentPosition(function(pos) {
     var lat = pos.coords.latitude;
     var lng = pos.coords.longitude;
-    var dict = sol.computeAll(new Date(), lat, lng);
+    var nowMs = Date.now();
+    var dict = sol.computeAll(new Date(nowMs), lat, lng);
+    try {
+      localStorage.setItem('solunar-cache-v1', JSON.stringify({
+        version: 1,
+        dataDate: dict.DataDate,
+        lat: lat,
+        lng: lng,
+        computedAt: nowMs,
+        dict: dict
+      }));
+    } catch (e) {
+      // ignore storage errors
+    }
     fetchWeatherPressure(lat, lng, function(wp) {
       var usePlugin = isPluginWeatherFresh();
       if (usePlugin) {

@@ -1,6 +1,6 @@
 # Solunar Cove
 
-Pebble watchface for Pebble Time 2 (`emery`) and Pebble Round 2 (`gabbro`). Source lives under `src/c/` (watchface C renderer) and `src/pkjs/` (solunar / weather / Clay configuration); build with `npm install && pebble build` to produce `build/solunar-face.pbw`.
+Pebble watchface + plugin for Pebble Time 2 (`emery`) and Pebble Round 2 (`gabbro`). Source lives under `src/c/` (watchface C renderer), `src/pkjs/` (solunar / weather / Clay configuration), and `plugin.js` (Pebble plugin data provider); build with `npm install && pebble build` to produce `build/solunar-face.pbw`.
 
 ---
 
@@ -31,6 +31,49 @@ Tap the watch to open the detail page: today's Major and Minor windows, moonrise
 PREVIEW STATUS
 An early release shared for feedback — the art and features will keep evolving. Moon event times are approximations (±10 min). Weather refreshes every 30 minutes.
 
+### Pebble Plugin Source (`fishing/activity`)
+
+Starting in **v0.1.14**, Solunar Cove bundles a Pebble Plugin data source (`plugin.js`, `manifestVersion: 2`) inside the same `.pbw`, so other Pebble watchfaces, apps, and Index can subscribe to live solunar fishing data computed with the exact same formulas as the watchface.
+
+- **Plugin UUID**: `dddc7dcb-fd9b-41d9-bac2-5a32b78af4e6`
+- **Category**: `fishing`
+- **Item**: `activity` (source `fishing/activity`)
+- **Caller permissions**: `["Location"]`
+- **Suggested refresh interval**: `900` seconds (15 min)
+- **Instances**: single instance `instanceId: "current"` (user's current location)
+
+| Property | Shapes | Example payload | Description |
+| --- | --- | --- | --- |
+| `name` | `shortText`, `longText` | `shortText: { text: "Solunar" }`, `longText: { text: "Solunar Cove" }` | Source display name |
+| `score` | `numericValue`, `shortText` | `numericValue: { value: 78, min: 0, max: 100 }`, `shortText: { text: "78" }` | Solunar fishing activity score (0–100), identical to the watchface formula |
+| `status` | `shortText`, `longText` | `shortText: { text: "Major" }`, `longText: { text: "Major (24m left)" }` | Current feeding period: `"Major"`, `"Minor"`, or `"Calm"` (`longText` includes remaining minutes when active) |
+| `next_major` | `timestamp`, `shortText` | `timestamp: { value: 1796556840 }`, `shortText: { text: "19:34" }` | Next upcoming Major period start (epoch seconds UTC + local `HH:MM`; rolls over to tomorrow after today's last window; omitted if unavailable) |
+| `next_minor` | `timestamp`, `shortText` | `timestamp: { value: 1796584440 }`, `shortText: { text: "03:14" }` | Next upcoming Minor period start (epoch seconds UTC + local `HH:MM`; rolls over to tomorrow after today's last window; omitted if unavailable) |
+| `moon_illumination` | `numericValue`, `shortText` | `numericValue: { value: 84, unit: "%", min: 0, max: 100 }`, `shortText: { text: "84%" }` | Current moon illumination percentage (0–100%) |
+
+Example consumer subscription (in another watchface's PKJS, with `Location` declared in `usesPermissions`):
+
+```js
+var sub = Pebble.subscribeToSource({
+  category: 'fishing',
+  item: 'activity',
+  properties: ['score', 'status', 'next_major', 'next_minor', 'moon_illumination'],
+  onData: function(envelope) {
+    var inst = envelope.instances && envelope.instances[0];
+    if (!inst) return;
+    var p = inst.properties;
+    console.log(
+      'Score:', p.score && p.score.numericValue && p.score.numericValue.value,
+      'Status:', p.status && p.status.shortText && p.status.shortText.text,
+      'Next Major:', p.next_major && p.next_major.shortText && p.next_major.shortText.text
+    );
+  },
+  onError: function(err) {
+    console.log('fishing/activity error:', err.code, err.message);
+  }
+});
+```
+
 ---
 
 ## 中文
@@ -59,3 +102,25 @@ Major 时段以月球中天为中心（约 ±1 小时），Minor 时段在月升
 
 预览版说明
 早期版本，先发出来听反馈——画面和功能会继续进化。月球事件时刻为近似值（±10 分钟）。天气每 30 分钟刷新一次。
+
+### Pebble 插件数据源（`fishing/activity`）
+
+自 **v0.1.14** 起，Solunar Cove 采用官方「表盘 + 插件同包」模式内置 `plugin.js`（`manifestVersion: 2`），向其他 Pebble 表盘、应用和 Index 开放与本表盘同公式、同口径的鱼口数据。
+
+- **插件 UUID**：`dddc7dcb-fd9b-41d9-bac2-5a32b78af4e6`
+- **类别（category）**：`fishing`
+- **条目（item）**：`activity`（数据源标识 `fishing/activity`）
+- **调用方权限（callerPermissions）**：`["Location"]`
+- **建议刷新周期（suggestedRefreshIntervalSec）**：`900` 秒（15 分钟）
+- **实例**：单实例 `instanceId: "current"`（当前位置）
+
+| 属性（Property） | 支持的 Shapes | 示例值 | 说明 |
+| --- | --- | --- | --- |
+| `name` | `shortText`, `longText` | `shortText: { text: "Solunar" }`, `longText: { text: "Solunar Cove" }` | 数据源名称 |
+| `score` | `numericValue`, `shortText` | `numericValue: { value: 78, min: 0, max: 100 }`, `shortText: { text: "78" }` | 鱼口活跃度评分（0–100），与表盘公式完全一致 |
+| `status` | `shortText`, `longText` | `shortText: { text: "Major" }`, `longText: { text: "Major (24m left)" }` | 当前时段状态：`Major` / `Minor` / `Calm`（活跃时 `longText` 附带剩余分钟） |
+| `next_major` | `timestamp`, `shortText` | `timestamp: { value: 1796556840 }`, `shortText: { text: "19:34" }` | 下个 Major 开始时刻（UTC 秒级时间戳 + 本地 `HH:MM`；今日窗口已过时自动滚动到明日首个窗口；不可用时省略） |
+| `next_minor` | `timestamp`, `shortText` | `timestamp: { value: 1796584440 }`, `shortText: { text: "03:14" }` | 下个 Minor 开始时刻（UTC 秒级时间戳 + 本地 `HH:MM`；今日窗口已过时自动滚动到明日首个窗口；不可用时省略） |
+| `moon_illumination` | `numericValue`, `shortText` | `numericValue: { value: 84, unit: "%", min: 0, max: 100 }`, `shortText: { text: "84%" }` | 当前月相照亮百分比（0–100%） |
+
+第三方消费端通过 `Pebble.subscribeToSource({ category: 'fishing', item: 'activity', ... })`（需在 `usesPermissions` 中声明 `Location`）即可接入，完整代码见上方英文示例。
