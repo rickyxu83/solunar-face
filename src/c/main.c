@@ -808,6 +808,19 @@ static void draw_bubble(GContext *ctx, int x, int y, const char *s, GColor bg) {
   draw_px_plain(ctx, x + (bw - tw) / 2, y + 4, s, 1, ink());
 }
 
+// Shared position of the leaping trophy fish during Major periods so the taut
+// fishing line and rod tip flex stay locked to the airborne fish every frame.
+static void trophy_fish_pos(int wl_y, int *lx_out, int *ly_out) {
+  int cyc = (s_frame + 3) % 8;
+  int jh = 19 + (int)(12.0 * sin(M_PI * (double)cyc / 7.0));
+#if defined(PBL_RECT)
+  *lx_out = W - 48 + (cyc - 3) * 2;
+#else
+  *lx_out = W - 76 + (cyc - 3) * 2;
+#endif
+  *ly_out = wl_y - jh;
+}
+
 // Smooth 1px-thin pixel-art cubic Bezier bamboo fishing rod (tapered highlight +
 // continuous spine, no midpoint peak or highlight break).
 static void draw_bamboo_rod(GContext *ctx, int hx, int hy, int tx, int ty, bool bent_rod) {
@@ -816,10 +829,12 @@ static void draw_bamboo_rod(GContext *ctx, int hx, int hy, int tx, int ty, bool 
   double p3x = (double)tx, p3y = (double)ty;
   int hi_pct;
   if (bent_rod) {
-    // Smooth cantilever arch bending naturally toward the leaping fish / bobber
-    p1x = p0x + 15.0; p1y = p0y - 13.5;
-    p2x = p0x + 38.0; p2y = p0y - 15.8;
-    hi_pct = 80;
+    // Physics fix (v0.1.10): hooked trophy fish is leaping in the air to the
+    // upper-right, pulling the rod tip smoothly UPWARD-RIGHT toward the fish.
+    double dy = p3y - p0y; // negative (tip higher than hand)
+    p1x = p0x + 19.0; p1y = p0y;
+    p2x = p0x + 38.0; p2y = p0y + dy * 0.27;
+    hi_pct = 82;
   } else {
     // Gentle continuous resting bamboo curve with unbroken highlight taper
     p1x = p0x + 16.0; p1y = p0y - 7.0;
@@ -866,6 +881,24 @@ static void draw_bamboo_rod(GContext *ctx, int hx, int hy, int tx, int ty, bool 
     px_rect(ctx, rx[i], ry[i], 1, 1, GColorWindsorTan);
   }
   px_rect(ctx, tx - 1, ty - 1, 2, 2, GColorPastelYellow);
+}
+
+// Crisp 1px Bresenham taut fishing line (optional subtle underside contrast on bright sky)
+static void draw_taut_line(GContext *ctx, int x0, int y0, int x1, int y1,
+                           GColor main_c, bool with_shadow, GColor shadow_c) {
+  int dx = abs(x1 - x0), dy = abs(y1 - y0);
+  int sx = (x0 < x1) ? 1 : -1;
+  int sy = (y0 < y1) ? 1 : -1;
+  int err = dx - dy;
+  int x = x0, y = y0;
+  while (1) {
+    if (with_shadow) px_rect(ctx, x, y + 1, 1, 1, shadow_c);
+    px_rect(ctx, x, y, 1, 1, main_c);
+    if (x == x1 && y == y1) break;
+    int e2 = 2 * err;
+    if (e2 > -dy) { err -= dy; x += sx; }
+    if (e2 < dx)  { err += dx; y += sy; }
+  }
 }
 
 // Cozy rocking wooden fishing skiff + glowing bow lantern + detailed straw-hat angler
@@ -947,38 +980,45 @@ static void draw_boat_and_angler(GContext *ctx, int bx, int wl_y,
 
   // ---- Bamboo fishing rod + line + bobber + submerged baited hook ----
   int hx = ax + 16, hy = ay + 10;
-  int tx = bx + 84;
-  int ty = bent_rod ? (ay + 11) : (ay - 7);
-  draw_bamboo_rod(ctx, hx, hy, tx, ty, bent_rod);
-
-  int bob_x = tx + (bent_rod ? 4 : 2);
-  int bob_y = wl_y + (bent_rod ? 2 : 0);
-  // Line above water
-  graphics_context_set_stroke_color(ctx, GColorWhite);
-  graphics_draw_line(ctx, GPoint(tx, ty + 1), GPoint(bob_x, bob_y));
-  // Submerged fishing line + glowing baited hook (depth reacts to period!)
-  int hook_y = (ps == PERIOD_MAJOR) ? (wl_y + 20)
-             : (ps == PERIOD_MINOR) ? (wl_y + 15)
-             : (wl_y + 30);
-  if (hook_y > SCENE_H - 14) hook_y = SCENE_H - 14;
-  for (int y = bob_y + 3; y < hook_y; y += 2) {
-    px_rect(ctx, bob_x, y, 1, 1, (ph == PH_NIGHT) ? GColorPictonBlue : GColorCeleste);
-  }
-  // Tiny silver J-hook + warm bait dot
-  px_rect(ctx, bob_x,     hook_y,     2, 3, GColorWhite);
-  px_rect(ctx, bob_x - 2, hook_y + 2, 3, 1, GColorWhite);
-  px_rect(ctx, bob_x - 2, hook_y + 1, 2, 2, GColorSunsetOrange);
-
-  // Red & white floating pixel bobber + surface ripple
-  px_rect(ctx, bob_x - 2, bob_y - 2, 5, 5, ink());
-  px_rect(ctx, bob_x - 1, bob_y - 1, 3, 1, GColorRed);
-  px_rect(ctx, bob_x - 1, bob_y,     3, 2, GColorWhite);
   if (bent_rod) {
-    // Active bobber splash during Major!
-    px_rect(ctx, bob_x - 7, wl_y,     15, 1, GColorWhite);
-    px_rect(ctx, bob_x - 5, wl_y - 3, 2,  2, GColorWhite);
-    px_rect(ctx, bob_x + 4, wl_y - 3, 2,  2, GColorWhite);
+    // Major strike: fish is hooked and leaping in the air! Rod flexes smoothly
+    // UP-RIGHT toward the airborne fish and taut line runs straight from tip to
+    // the leaping fish (no contradictory bobber/underwater hook in water).
+    int fish_lx = 0, fish_ly = 0;
+    trophy_fish_pos(wl_y, &fish_lx, &fish_ly);
+    int tx = hx + 49;
+    int ty = fish_ly + 5;
+    if (ty < hy - 13) ty = hy - 13;
+    if (ty > hy - 4)  ty = hy - 4;
+    draw_bamboo_rod(ctx, hx, hy, tx, ty, true);
+    bool bright_sky = (ph == PH_DAY && weather < 2);
+    draw_taut_line(ctx, tx + 1, ty, fish_lx + 8, fish_ly + 1,
+                   GColorWhite, bright_sky, GColorCadetBlue);
   } else {
+    int tx = bx + 84;
+    int ty = ay - 7;
+    draw_bamboo_rod(ctx, hx, hy, tx, ty, false);
+
+    int bob_x = tx + 2;
+    int bob_y = wl_y;
+    // Line above water
+    graphics_context_set_stroke_color(ctx, GColorWhite);
+    graphics_draw_line(ctx, GPoint(tx, ty + 1), GPoint(bob_x, bob_y));
+    // Submerged fishing line + glowing baited hook (depth reacts to period!)
+    int hook_y = (ps == PERIOD_MINOR) ? (wl_y + 15) : (wl_y + 30);
+    if (hook_y > SCENE_H - 14) hook_y = SCENE_H - 14;
+    for (int y = bob_y + 3; y < hook_y; y += 2) {
+      px_rect(ctx, bob_x, y, 1, 1, (ph == PH_NIGHT) ? GColorPictonBlue : GColorCeleste);
+    }
+    // Tiny silver J-hook + warm bait dot
+    px_rect(ctx, bob_x,     hook_y,     2, 3, GColorWhite);
+    px_rect(ctx, bob_x - 2, hook_y + 2, 3, 1, GColorWhite);
+    px_rect(ctx, bob_x - 2, hook_y + 1, 2, 2, GColorSunsetOrange);
+
+    // Red & white floating pixel bobber + surface ripple
+    px_rect(ctx, bob_x - 2, bob_y - 2, 5, 5, ink());
+    px_rect(ctx, bob_x - 1, bob_y - 1, 3, 1, GColorRed);
+    px_rect(ctx, bob_x - 1, bob_y,     3, 2, GColorWhite);
     px_rect(ctx, bob_x - 5, wl_y + 1, 11, 1, GColorWhite);
   }
 
@@ -1273,14 +1313,9 @@ static void scene_update(Layer *layer, GContext *ctx) {
 
     if (ps == PERIOD_MAJOR && i == 0) {
       // Heroic 26x15 golden trophy fish leaping HIGH out of the water on the right!
-      int cyc = (s_frame + 3) % 8;
-      int jh = 19 + (int)(12.0 * sin(M_PI * (double)cyc / 7.0));
-#if defined(PBL_RECT)
-      int lx = W - 48 + (cyc - 3) * 2;
-#else
-      int lx = W - 76 + (cyc - 3) * 2;
-#endif
-      int ly = wl_y - jh;
+      int lx = 0, ly = 0;
+      trophy_fish_pos(wl_y, &lx, &ly);
+      int jh = wl_y - ly;
       int launch_x = lx - 18;
 
       // Shadowed droplet leap arc from waterline to airborne tail
