@@ -26,7 +26,7 @@ THE SCENE, ELEMENT BY ELEMENT
 THE SCIENCE
 Major periods centre on the moon's transits (about ±1 hour), Minor periods on moonrise and moonset (about ±45 minutes). The activity score weighs the moon phase (best near new and full moon), period overlaps and twilight. Sun, moon and tide figures are computed from your phone's location; the moon phase works anywhere, no location needed.
 
-Press Down for the detail page: today's Major and Minor windows, moonrise, moonset, transit, and air pressure with its 3-hour trend.
+Choose your own key or gesture for the detail page in Settings: today's Major and Minor windows, moonrise, moonset, transit, and air pressure with its 3-hour trend.
 
 PREVIEW STATUS
 An early release shared for feedback — the art and features will keep evolving. Moon event times are approximations (±10 min). Weather refreshes every 30 minutes.
@@ -55,7 +55,7 @@ Solunar Cove 把真实的钓鱼科学变成一幅会动的像素风景。画面�
 背后的科学
 Major 时段以月球中天为中心（约 ±1 小时），Minor 时段在月升、月落前后（约 ±45 分钟）。活跃度评分综合月相（朔望月前后最佳）、时段重叠和晨昏时段。太阳、月亮与潮位数据由手机定位真算；月相不需要定位也能算。
 
-按 Down 键打开详情页：今日 Major/Minor 窗口、月升、月落、中天时刻，以及气压和它的 3 小时趋势。
+在设置页里自选打开详情页的按键或手势：今日 Major/Minor 窗口、月升、月落、中天时刻，以及气压和它的 3 小时趋势。
 
 预览版说明
 早期版本，先发出来听反馈——画面和功能会继续进化。月球事件时刻为近似值（±10 分钟）。天气每 30 分钟刷新一次。

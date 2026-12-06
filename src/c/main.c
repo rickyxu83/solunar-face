@@ -46,26 +46,51 @@ typedef struct {
   int32_t weather_valid;
 } SolData;
 
-#define PERSIST_INVERT        1
-#define PERSIST_PRESS         2
-#define PERSIST_DATA          3
-#define PERSIST_ANIM_RATE     4
-#define PERSIST_ANIM_TRIGGER  5
-#define PERSIST_DATA_REFRESH  6
+#define PERSIST_INVERT          1
+#define PERSIST_PRESS           2
+#define PERSIST_DATA            3
+#define PERSIST_ANIM_RATE       4
+#define PERSIST_ANIM_TRIGGER    5
+#define PERSIST_DATA_REFRESH    6
+#define PERSIST_DETAIL_TRIGGER  7
 
 enum {
   ANIM_TRIG_ALWAYS = 0,
   ANIM_TRIG_WRIST  = 1
 };
 
+enum {
+  DETAIL_SELECT_SHORT = 0,
+  DETAIL_SELECT_LONG  = 1,
+  DETAIL_UP_SHORT     = 2,
+  DETAIL_DOWN_SHORT   = 3,
+  DETAIL_SINGLE_TAP   = 4,
+  DETAIL_DOUBLE_TAP   = 5,
+  DETAIL_FLICK        = 6,
+  DETAIL_OFF          = 7
+};
+
 #define WRIST_BURST_MS 10000
+
+// 10 Hz batched accelerometer gesture detector (batch 5 -> 2 wakeups/sec)
+#define ACCEL_BATCH_SIZE     5
+#define TAP_JERK_THRESH      520   // mg L1 delta (|dx|+|dy|+|dz|) for sharp tap
+#define TAP_DZ_THRESH        360   // mg Z-axis delta for perpendicular glass knock
+#define FLICK_XY_THRESH      680   // mg lateral/rotational |dx|+|dy| for wrist flick
+#define TAP_DEDUP_MS         160   // ignore ringing / dual-sensor dup within 160 ms
+#define DOUBLE_TAP_MAX_MS    900   // 2nd knock within 160..900 ms toggles detail page
+#define TOGGLE_COOLDOWN_MS   900   // lockout after toggle so bounce cannot re-trigger
+#define WRIST_MOTION_THRESH  320   // mg L1 delta for gentle flick / wrist wake
+#define WRIST_VIEW_Z_MAX    -580   // watch face roughly facing viewer (mg)
+#define WRIST_AWAY_Z_MIN    -350   // watch previously tilted away from viewer (mg)
 
 static SolData s_data;
 static bool s_invert = false;
 static bool s_show_press = true;
-static int s_anim_rate = 1;                    // 1 (default), 5, 30, 0 (off)
-static int s_anim_trigger = ANIM_TRIG_ALWAYS;  // 0 always (default), 1 wrist-raise 10s
-static int s_data_refresh = 30;                // 15, 30 (default), 60 minutes
+static int s_anim_rate = 1;                         // 1 (default), 5, 30, 0 (off)
+static int s_anim_trigger = ANIM_TRIG_ALWAYS;       // 0 always (default), 1 wrist-raise 10s
+static int s_data_refresh = 30;                     // 15, 30 (default), 60 minutes
+static int s_detail_trigger = DETAIL_SELECT_SHORT;  // 0 Select short (default) .. 7 Off
 
 static Window *s_win;
 static Window *s_detail_win;
@@ -76,6 +101,15 @@ static int s_frame = 0;
 static AppTimer *s_anim_timer = NULL;
 static AppTimer *s_burst_timer = NULL;
 static bool s_burst_active = false;
+
+// Gesture detector state
+static bool s_accel_subscribed = false;
+static bool s_accel_has_prev = false;
+static int16_t s_prev_x = 0, s_prev_y = 0, s_prev_z = 0;
+static bool s_was_tilted_away = false;
+static bool s_pending_tap = false;
+static uint64_t s_last_tap_ms = 0;
+static uint64_t s_last_toggle_ms = 0;
 
 /* ---------------------------------------------------------- layout consts */
 
@@ -1468,6 +1502,11 @@ static int normalize_data_refresh(int v) {
   return 30;
 }
 
+static int normalize_detail_trigger(int v) {
+  if (v >= DETAIL_SELECT_SHORT && v <= DETAIL_OFF) return v;
+  return DETAIL_SELECT_SHORT;
+}
+
 static int anim_interval_ms(void) {
   if (s_anim_rate == 1) return 1000;
   if (s_anim_rate == 5) return 5000;
@@ -1578,22 +1617,228 @@ static void on_app_focus(bool in_focus) {
   }
 }
 
-static void tap_toggle(AccelAxisType axis, int32_t dir) {
-  (void)axis; (void)dir;
-  if (window_stack_get_top_window() == s_detail_win) {
-    window_stack_pop(true);
-    return;
-  }
-  if (s_anim_trigger == ANIM_TRIG_WRIST && s_anim_rate > 0 && !s_burst_active) {
-    // First flick/tap in wrist-raise mode starts a 10s animation burst on the watchface.
-    // A second tap while animating still opens the detail page.
-    trigger_wrist_burst("tap");
-    return;
-  }
-  window_stack_push(s_detail_win, true);
+static uint64_t now_epoch_ms(void) {
+  time_t s = 0;
+  uint16_t ms = 0;
+  time_ms(&s, &ms);
+  return (uint64_t)s * 1000ULL + (uint64_t)ms;
 }
 
-static void main_click_provider(void *ctx) { (void)ctx; }
+static void toggle_detail_page(const char *src) {
+  if (s_detail_trigger == DETAIL_OFF) return;
+  if (window_stack_get_top_window() == s_detail_win) {
+    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_GESTURE toggle src=%s action=close_detail", src);
+    window_stack_pop(true);
+  } else {
+    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_GESTURE toggle src=%s action=open_detail", src);
+    window_stack_push(s_detail_win, true);
+  }
+}
+
+static bool toggle_in_cooldown(uint64_t ts_ms) {
+  if (s_last_toggle_ms == 0) return false;
+  if (ts_ms <= s_last_toggle_ms) return true;
+  return (ts_ms - s_last_toggle_ms) < TOGGLE_COOLDOWN_MS;
+}
+
+// Unified sharp-impulse feed shared by 10Hz accel_data detector and hw accel_tap supplement.
+static void register_tap_impulse(uint64_t ts_ms, const char *src) {
+  // Deduplicate ringing / simultaneous accel_data + hw_tap detection of the same knock
+  if (s_last_tap_ms > 0 &&
+      (ts_ms <= s_last_tap_ms || (ts_ms - s_last_tap_ms) < TAP_DEDUP_MS)) {
+    return;
+  }
+
+  // Feed wrist-raise animation trigger on any sharp tap/flick while on main watchface
+  if (s_anim_trigger == ANIM_TRIG_WRIST && s_anim_rate > 0 &&
+      window_stack_get_top_window() == s_win) {
+    trigger_wrist_burst(src);
+  }
+
+  // Only respond to detail-page toggle if user selected Single Tap or Double Tap!
+  if (s_detail_trigger == DETAIL_SINGLE_TAP) {
+    s_last_tap_ms = ts_ms;
+    s_pending_tap = false;
+    if (!toggle_in_cooldown(ts_ms)) {
+      s_last_toggle_ms = ts_ms;
+      toggle_detail_page("single_tap");
+    }
+    return;
+  }
+
+  if (s_detail_trigger == DETAIL_DOUBLE_TAP) {
+    if (toggle_in_cooldown(ts_ms)) {
+      s_pending_tap = false;
+      return;
+    }
+    if (s_pending_tap && ts_ms >= s_last_tap_ms &&
+        (ts_ms - s_last_tap_ms) <= DOUBLE_TAP_MAX_MS) {
+      s_pending_tap = false;
+      s_last_tap_ms = ts_ms;
+      s_last_toggle_ms = ts_ms;
+      toggle_detail_page("double_tap");
+      return;
+    }
+    s_pending_tap = true;
+    s_last_tap_ms = ts_ms;
+    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_GESTURE tap1 src=%s", src);
+    return;
+  }
+
+  // DetailTrigger is button / flick / off: tap does NOT touch detail page.
+  s_last_tap_ms = ts_ms;
+  s_pending_tap = false;
+}
+
+static void register_wrist_flick(uint64_t ts_ms, const char *src) {
+  if (s_detail_trigger != DETAIL_FLICK) return;
+  if (toggle_in_cooldown(ts_ms)) return;
+  s_last_toggle_ms = ts_ms;
+  toggle_detail_page(src);
+}
+
+static void accel_data_handler(AccelData *data, uint32_t num_samples) {
+  if (!data || num_samples == 0) return;
+
+  uint64_t batch_end_ms = now_epoch_ms();
+  bool wrist_woke_in_batch = false;
+
+  for (uint32_t i = 0; i < num_samples; i++) {
+    if (data[i].did_vibrate) {
+      // Ignore watch vibration so incoming notifications never false-trigger
+      s_accel_has_prev = false;
+      continue;
+    }
+
+    int16_t x = data[i].x;
+    int16_t y = data[i].y;
+    int16_t z = data[i].z;
+
+    uint64_t offset_ms = (uint64_t)(num_samples - 1 - i) * 100ULL;
+    uint64_t sample_ms = (batch_end_ms > offset_ms) ? (batch_end_ms - offset_ms) : batch_end_ms;
+
+    // Track wrist-raise orientation transition (tilted away -> facing viewer)
+    bool tilted_to_view = false;
+    if (z >= WRIST_AWAY_Z_MIN) {
+      s_was_tilted_away = true;
+    } else if (s_was_tilted_away && z <= WRIST_VIEW_Z_MAX) {
+      s_was_tilted_away = false;
+      tilted_to_view = true;
+      if (!wrist_woke_in_batch && s_anim_trigger == ANIM_TRIG_WRIST &&
+          s_anim_rate > 0 && window_stack_get_top_window() == s_win) {
+        wrist_woke_in_batch = true;
+        trigger_wrist_burst("wrist_tilt");
+      }
+    }
+
+    if (s_accel_has_prev) {
+      int dx = abs((int)x - (int)s_prev_x);
+      int dy = abs((int)y - (int)s_prev_y);
+      int dz = abs((int)z - (int)s_prev_z);
+      int xy_jerk = dx + dy;
+      int jerk = xy_jerk + dz;
+
+      // Flick trigger (rotational/lateral wrist flick)
+      if (s_detail_trigger == DETAIL_FLICK &&
+          (xy_jerk >= FLICK_XY_THRESH || (tilted_to_view && jerk >= 450))) {
+        register_wrist_flick(sample_ms, "flick");
+        wrist_woke_in_batch = true;
+      }
+
+      // Sharp tap impulse (feeds Single Tap / Double Tap detail triggers + Wrist anim)
+      if (jerk >= TAP_JERK_THRESH || dz >= TAP_DZ_THRESH) {
+        register_tap_impulse(sample_ms, "accel");
+        wrist_woke_in_batch = true;
+      } else if (!wrist_woke_in_batch && jerk >= WRIST_MOTION_THRESH &&
+                 s_anim_trigger == ANIM_TRIG_WRIST && s_anim_rate > 0 &&
+                 window_stack_get_top_window() == s_win && !s_burst_active) {
+        wrist_woke_in_batch = true;
+        trigger_wrist_burst("wrist_flick");
+      }
+    }
+
+    s_prev_x = x;
+    s_prev_y = y;
+    s_prev_z = z;
+    s_accel_has_prev = true;
+  }
+}
+
+// Supplementary hardware tap interrupt: catches ultra-brief (<50ms) knocks
+// that might fall between 10Hz samples, feeding the exact same state machine.
+static void tap_supplement_cb(AccelAxisType axis, int32_t dir) {
+  (void)axis; (void)dir;
+  uint64_t ts = now_epoch_ms();
+  if (s_detail_trigger == DETAIL_FLICK && axis != ACCEL_AXIS_Z) {
+    register_wrist_flick(ts, "hw_flick");
+    return;
+  }
+  register_tap_impulse(ts, "hw_tap");
+}
+
+static void btn_toggle_handler(ClickRecognizerRef recognizer, void *context) {
+  (void)context;
+  ButtonId bid = click_recognizer_get_button_id(recognizer);
+  const char *label = (bid == BUTTON_ID_SELECT) ? "btn_select" :
+                      (bid == BUTTON_ID_UP)     ? "btn_up" :
+                      (bid == BUTTON_ID_DOWN)   ? "btn_down" : "btn";
+  toggle_detail_page(label);
+}
+
+static void main_click_provider(void *ctx) {
+  (void)ctx;
+  // Bind ONLY the user-selected physical button; unselected buttons are untouched.
+  switch (s_detail_trigger) {
+    case DETAIL_SELECT_SHORT:
+      window_single_click_subscribe(BUTTON_ID_SELECT, btn_toggle_handler);
+      break;
+    case DETAIL_SELECT_LONG:
+      window_long_click_subscribe(BUTTON_ID_SELECT, 500, btn_toggle_handler, NULL);
+      break;
+    case DETAIL_UP_SHORT:
+      window_single_click_subscribe(BUTTON_ID_UP, btn_toggle_handler);
+      break;
+    case DETAIL_DOWN_SHORT:
+      window_single_click_subscribe(BUTTON_ID_DOWN, btn_toggle_handler);
+      break;
+    default:
+      break;
+  }
+}
+
+static void sync_accel_subscriptions(void) {
+  bool need_gesture = (s_detail_trigger == DETAIL_SINGLE_TAP ||
+                       s_detail_trigger == DETAIL_DOUBLE_TAP ||
+                       s_detail_trigger == DETAIL_FLICK);
+  bool need_wrist = (s_anim_trigger == ANIM_TRIG_WRIST && s_anim_rate > 0);
+  bool need_accel = need_gesture || need_wrist;
+
+  if (need_accel && !s_accel_subscribed) {
+    s_accel_has_prev = false;
+    s_pending_tap = false;
+    accel_service_set_sampling_rate(ACCEL_SAMPLING_10HZ);
+    accel_data_service_subscribe(ACCEL_BATCH_SIZE, accel_data_handler);
+    accel_tap_service_subscribe(tap_supplement_cb);
+    s_accel_subscribed = true;
+    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_GESTURE accel_on detail=%d anim_trig=%d",
+            s_detail_trigger, s_anim_trigger);
+  } else if (!need_accel && s_accel_subscribed) {
+    accel_tap_service_unsubscribe();
+    accel_data_service_unsubscribe();
+    s_accel_subscribed = false;
+    s_accel_has_prev = false;
+    s_pending_tap = false;
+    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_GESTURE accel_off");
+  }
+}
+
+static void apply_detail_trigger(void) {
+  s_pending_tap = false;
+  if (s_win) window_set_click_config_provider(s_win, main_click_provider);
+  if (s_detail_win) window_set_click_config_provider(s_detail_win, main_click_provider);
+  sync_accel_subscriptions();
+  APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_GESTURE detail_trigger=%d", s_detail_trigger);
+}
 
 /* ------------------------------------------------------------ messaging */
 
@@ -1616,6 +1861,7 @@ static void inbox(DictionaryIterator *it, void *ctx) {
   (void)ctx;
   bool got_data = false;
   bool anim_changed = false;
+  bool detail_changed = false;
   Tuple *t;
   if ((t = dict_find(it, MESSAGE_KEY_Invert))) {
     s_invert = parse_tuple_int(t, 0) != 0;
@@ -1638,6 +1884,11 @@ static void inbox(DictionaryIterator *it, void *ctx) {
   if ((t = dict_find(it, MESSAGE_KEY_DataRefresh))) {
     s_data_refresh = normalize_data_refresh(parse_tuple_int(t, 30));
     persist_write_int(PERSIST_DATA_REFRESH, s_data_refresh);
+  }
+  if ((t = dict_find(it, MESSAGE_KEY_DetailTrigger))) {
+    s_detail_trigger = normalize_detail_trigger(parse_tuple_int(t, DETAIL_SELECT_SHORT));
+    persist_write_int(PERSIST_DETAIL_TRIGGER, s_detail_trigger);
+    detail_changed = true;
   }
 #define GETI(key, field) \
   if ((t = dict_find(it, key))) { s_data.field = t->value->int32; got_data = true; }
@@ -1667,7 +1918,13 @@ static void inbox(DictionaryIterator *it, void *ctx) {
   GETI(MESSAGE_KEY_WeatherValid, weather_valid)
 #undef GETI
   if (got_data) persist_write_data(PERSIST_DATA, &s_data, sizeof(s_data));
-  if (anim_changed) apply_anim_policy(false);
+  if (anim_changed) {
+    apply_anim_policy(false);
+    sync_accel_subscriptions();
+  }
+  if (detail_changed) {
+    apply_detail_trigger();
+  }
   if (s_scene) layer_mark_dirty(s_scene);
   if (s_detail_layer) layer_mark_dirty(s_detail_layer);
 }
@@ -1714,6 +1971,9 @@ static void init(void) {
   if (persist_exists(PERSIST_DATA_REFRESH)) {
     s_data_refresh = normalize_data_refresh(persist_read_int(PERSIST_DATA_REFRESH));
   }
+  if (persist_exists(PERSIST_DETAIL_TRIGGER)) {
+    s_detail_trigger = normalize_detail_trigger(persist_read_int(PERSIST_DETAIL_TRIGGER));
+  }
 
   s_win = window_create();
   window_set_click_config_provider(s_win, main_click_provider);
@@ -1737,7 +1997,7 @@ static void init(void) {
   app_message_open(256, 128);
 
   tick_timer_service_subscribe(MINUTE_UNIT, minute_tick_cb);
-  accel_tap_service_subscribe(tap_toggle);
+  sync_accel_subscriptions();
   app_focus_service_subscribe_handlers((AppFocusHandlers){
     .did_focus = on_app_focus,
   });
@@ -1751,7 +2011,11 @@ static void init(void) {
 static void deinit(void) {
   stop_anim_timers();
   app_focus_service_unsubscribe();
-  accel_tap_service_unsubscribe();
+  if (s_accel_subscribed) {
+    accel_tap_service_unsubscribe();
+    accel_data_service_unsubscribe();
+    s_accel_subscribed = false;
+  }
   tick_timer_service_unsubscribe();
   layer_destroy(s_scene);
   layer_destroy(s_detail_layer);
