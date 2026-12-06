@@ -68,10 +68,15 @@ enum {
   DETAIL_DOUBLE_TAP   = 5,
   DETAIL_FLICK        = 6,
   DETAIL_OFF          = 7,
-  DETAIL_UP_DOWN_CHORD = 8
+  // 8 was v0.1.4 Up+Down chord (retired in v0.1.5 -> falls back to DETAIL_SELECT_SHORT)
+  DETAIL_BEZEL_TAP    = 9
 };
 
-#define CHORD_WINDOW_MS 150
+enum {
+  ACCEL_MODE_OFF   = 0,
+  ACCEL_MODE_10HZ  = 1,
+  ACCEL_MODE_BEZEL = 2
+};
 
 #define WRIST_BURST_MS 10000
 
@@ -87,13 +92,21 @@ enum {
 #define WRIST_VIEW_Z_MAX    -580   // watch face roughly facing viewer (mg)
 #define WRIST_AWAY_Z_MIN    -350   // watch previously tilted away from viewer (mg)
 
+// Dedicated 50 Hz bezel-tap detector (batch 5 -> 100 ms latency, 20 ms/sample):
+// tuned sensitivity-first for short, sharp mechanical bezel knocks on any axis.
+#define BEZEL_ACCEL_BATCH_SIZE 5
+#define BEZEL_JERK1_THRESH     260  // mg 20 ms L1 delta (|dx|+|dy|+|dz|)
+#define BEZEL_AXIS_THRESH      200  // mg 20 ms single-axis spike (X, Y, or Z)
+#define BEZEL_JERK2_THRESH     360  // mg 40 ms 2-sample peak-capture L1 delta
+#define BEZEL_JERK2_MIN1       130  // mg active 20 ms edge accompanying 40 ms peak
+
 static SolData s_data;
 static bool s_invert = false;
 static bool s_show_press = true;
 static int s_anim_rate = 1;                         // 1 (default), 5, 30, 0 (off)
 static int s_anim_trigger = ANIM_TRIG_ALWAYS;       // 0 always (default), 1 wrist-raise 10s
 static int s_data_refresh = 30;                     // 15, 30 (default), 60 minutes
-static int s_detail_trigger = DETAIL_SELECT_SHORT;  // 0 Select short (default) .. 8 Up+Down chord
+static int s_detail_trigger = DETAIL_SELECT_SHORT;  // 0..7 or 9 Bezel tap (8 retired -> 0)
 
 static Window *s_win;
 static Window *s_detail_win;
@@ -106,15 +119,15 @@ static AppTimer *s_burst_timer = NULL;
 static bool s_burst_active = false;
 
 // Gesture detector state
-static bool s_accel_subscribed = false;
+static int s_accel_mode = ACCEL_MODE_OFF;
 static bool s_accel_has_prev = false;
+static bool s_accel_has_prev2 = false;
 static int16_t s_prev_x = 0, s_prev_y = 0, s_prev_z = 0;
+static int16_t s_prev2_x = 0, s_prev2_y = 0, s_prev2_z = 0;
 static bool s_was_tilted_away = false;
 static bool s_pending_tap = false;
 static uint64_t s_last_tap_ms = 0;
 static uint64_t s_last_toggle_ms = 0;
-static uint64_t s_chord_up_ms = 0;
-static uint64_t s_chord_down_ms = 0;
 
 /* ---------------------------------------------------------- layout consts */
 
@@ -1508,7 +1521,8 @@ static int normalize_data_refresh(int v) {
 }
 
 static int normalize_detail_trigger(int v) {
-  if (v >= DETAIL_SELECT_SHORT && v <= DETAIL_UP_DOWN_CHORD) return v;
+  // Valid values: 0..7 and 9 (Bezel tap). Retired 8 (Up+Down chord) falls back to default 0.
+  if ((v >= DETAIL_SELECT_SHORT && v <= DETAIL_OFF) || v == DETAIL_BEZEL_TAP) return v;
   return DETAIL_SELECT_SHORT;
 }
 
@@ -1702,16 +1716,29 @@ static void register_wrist_flick(uint64_t ts_ms, const char *src) {
   toggle_detail_page(src);
 }
 
+static void register_bezel_tap(uint64_t ts_ms, const char *src) {
+  if (s_detail_trigger != DETAIL_BEZEL_TAP) return;
+  if (s_anim_trigger == ANIM_TRIG_WRIST && s_anim_rate > 0 &&
+      window_stack_get_top_window() == s_win) {
+    trigger_wrist_burst(src);
+  }
+  if (toggle_in_cooldown(ts_ms)) return;
+  s_last_toggle_ms = ts_ms;
+  toggle_detail_page(src);
+}
+
 static void accel_data_handler(AccelData *data, uint32_t num_samples) {
   if (!data || num_samples == 0) return;
 
   uint64_t batch_end_ms = now_epoch_ms();
+  uint64_t sample_step_ms = (s_accel_mode == ACCEL_MODE_BEZEL) ? 20ULL : 100ULL;
   bool wrist_woke_in_batch = false;
 
   for (uint32_t i = 0; i < num_samples; i++) {
     if (data[i].did_vibrate) {
       // Ignore watch vibration so incoming notifications never false-trigger
       s_accel_has_prev = false;
+      s_accel_has_prev2 = false;
       continue;
     }
 
@@ -1719,7 +1746,7 @@ static void accel_data_handler(AccelData *data, uint32_t num_samples) {
     int16_t y = data[i].y;
     int16_t z = data[i].z;
 
-    uint64_t offset_ms = (uint64_t)(num_samples - 1 - i) * 100ULL;
+    uint64_t offset_ms = (uint64_t)(num_samples - 1 - i) * sample_step_ms;
     uint64_t sample_ms = (batch_end_ms > offset_ms) ? (batch_end_ms - offset_ms) : batch_end_ms;
 
     // Track wrist-raise orientation transition (tilted away -> facing viewer)
@@ -1743,25 +1770,52 @@ static void accel_data_handler(AccelData *data, uint32_t num_samples) {
       int xy_jerk = dx + dy;
       int jerk = xy_jerk + dz;
 
-      // Flick trigger (rotational/lateral wrist flick)
-      if (s_detail_trigger == DETAIL_FLICK &&
-          (xy_jerk >= FLICK_XY_THRESH || (tilted_to_view && jerk >= 450))) {
-        register_wrist_flick(sample_ms, "flick");
-        wrist_woke_in_batch = true;
-      }
+      if (s_detail_trigger == DETAIL_BEZEL_TAP) {
+        // Dedicated 50 Hz short-hard-pulse bezel knock detector (X/Y/Z omnidirectional)
+        int max_d1 = dx;
+        if (dy > max_d1) max_d1 = dy;
+        if (dz > max_d1) max_d1 = dz;
 
-      // Sharp tap impulse (feeds Single Tap / Double Tap detail triggers + Wrist anim)
-      if (jerk >= TAP_JERK_THRESH || dz >= TAP_DZ_THRESH) {
-        register_tap_impulse(sample_ms, "accel");
-        wrist_woke_in_batch = true;
-      } else if (!wrist_woke_in_batch && jerk >= WRIST_MOTION_THRESH &&
-                 s_anim_trigger == ANIM_TRIG_WRIST && s_anim_rate > 0 &&
-                 window_stack_get_top_window() == s_win && !s_burst_active) {
-        wrist_woke_in_batch = true;
-        trigger_wrist_burst("wrist_flick");
+        bool hit = (jerk >= BEZEL_JERK1_THRESH) || (max_d1 >= BEZEL_AXIS_THRESH);
+        if (!hit && s_accel_has_prev2) {
+          int jerk2 = abs((int)x - (int)s_prev2_x) +
+                      abs((int)y - (int)s_prev2_y) +
+                      abs((int)z - (int)s_prev2_z);
+          if (jerk2 >= BEZEL_JERK2_THRESH && jerk >= BEZEL_JERK2_MIN1) {
+            hit = true;
+          }
+        }
+        if (hit) {
+          register_bezel_tap(sample_ms, "bezel_accel");
+          wrist_woke_in_batch = true;
+        }
+      } else {
+        // Flick trigger (rotational/lateral wrist flick)
+        if (s_detail_trigger == DETAIL_FLICK &&
+            (xy_jerk >= FLICK_XY_THRESH || (tilted_to_view && jerk >= 450))) {
+          register_wrist_flick(sample_ms, "flick");
+          wrist_woke_in_batch = true;
+        }
+
+        // Sharp tap impulse (feeds Single Tap / Double Tap detail triggers + Wrist anim)
+        if (jerk >= TAP_JERK_THRESH || dz >= TAP_DZ_THRESH) {
+          register_tap_impulse(sample_ms, "accel");
+          wrist_woke_in_batch = true;
+        } else if (!wrist_woke_in_batch && jerk >= WRIST_MOTION_THRESH &&
+                   s_anim_trigger == ANIM_TRIG_WRIST && s_anim_rate > 0 &&
+                   window_stack_get_top_window() == s_win && !s_burst_active) {
+          wrist_woke_in_batch = true;
+          trigger_wrist_burst("wrist_flick");
+        }
       }
     }
 
+    if (s_accel_has_prev) {
+      s_prev2_x = s_prev_x;
+      s_prev2_y = s_prev_y;
+      s_prev2_z = s_prev_z;
+      s_accel_has_prev2 = true;
+    }
     s_prev_x = x;
     s_prev_y = y;
     s_prev_z = z;
@@ -1769,11 +1823,15 @@ static void accel_data_handler(AccelData *data, uint32_t num_samples) {
   }
 }
 
-// Supplementary hardware tap interrupt: catches ultra-brief (<50ms) knocks
-// that might fall between 10Hz samples, feeding the exact same state machine.
+// Supplementary hardware tap interrupt: catches ultra-brief (<20ms) knocks
+// via the accelerometer ASIC DSP on any axis (X/Y/Z).
 static void tap_supplement_cb(AccelAxisType axis, int32_t dir) {
-  (void)axis; (void)dir;
+  (void)dir;
   uint64_t ts = now_epoch_ms();
+  if (s_detail_trigger == DETAIL_BEZEL_TAP) {
+    register_bezel_tap(ts, "hw_bezel_tap");
+    return;
+  }
   if (s_detail_trigger == DETAIL_FLICK && axis != ACCEL_AXIS_Z) {
     register_wrist_flick(ts, "hw_flick");
     return;
@@ -1790,37 +1848,9 @@ static void btn_toggle_handler(ClickRecognizerRef recognizer, void *context) {
   toggle_detail_page(label);
 }
 
-static void chord_raw_down_handler(ClickRecognizerRef recognizer, void *context) {
-  (void)context;
-  if (s_detail_trigger != DETAIL_UP_DOWN_CHORD) return;
-  ButtonId bid = click_recognizer_get_button_id(recognizer);
-  uint64_t ts = now_epoch_ms();
-  if (bid == BUTTON_ID_UP) {
-    s_chord_up_ms = ts;
-  } else if (bid == BUTTON_ID_DOWN) {
-    s_chord_down_ms = ts;
-  } else {
-    return;
-  }
-
-  if (s_chord_up_ms > 0 && s_chord_down_ms > 0) {
-    uint64_t dt = (s_chord_up_ms >= s_chord_down_ms)
-                    ? (s_chord_up_ms - s_chord_down_ms)
-                    : (s_chord_down_ms - s_chord_up_ms);
-    if (dt <= CHORD_WINDOW_MS) {
-      s_chord_up_ms = 0;
-      s_chord_down_ms = 0;
-      if (!toggle_in_cooldown(ts)) {
-        s_last_toggle_ms = ts;
-        toggle_detail_page("chord_up_down");
-      }
-    }
-  }
-}
-
 static void main_click_provider(void *ctx) {
   (void)ctx;
-  // Bind ONLY the user-selected physical button(s); unselected inputs are untouched.
+  // Bind ONLY the user-selected physical button; unselected inputs are untouched.
   switch (s_detail_trigger) {
     case DETAIL_SELECT_SHORT:
       window_single_click_subscribe(BUTTON_ID_SELECT, btn_toggle_handler);
@@ -1834,45 +1864,54 @@ static void main_click_provider(void *ctx) {
     case DETAIL_DOWN_SHORT:
       window_single_click_subscribe(BUTTON_ID_DOWN, btn_toggle_handler);
       break;
-    case DETAIL_UP_DOWN_CHORD:
-      window_raw_click_subscribe(BUTTON_ID_UP, chord_raw_down_handler, NULL, NULL);
-      window_raw_click_subscribe(BUTTON_ID_DOWN, chord_raw_down_handler, NULL, NULL);
-      break;
     default:
       break;
   }
 }
 
 static void sync_accel_subscriptions(void) {
-  bool need_gesture = (s_detail_trigger == DETAIL_SINGLE_TAP ||
-                       s_detail_trigger == DETAIL_DOUBLE_TAP ||
-                       s_detail_trigger == DETAIL_FLICK);
-  bool need_wrist = (s_anim_trigger == ANIM_TRIG_WRIST && s_anim_rate > 0);
-  bool need_accel = need_gesture || need_wrist;
+  int target_mode = ACCEL_MODE_OFF;
+  if (s_detail_trigger == DETAIL_BEZEL_TAP) {
+    target_mode = ACCEL_MODE_BEZEL;
+  } else if (s_detail_trigger == DETAIL_SINGLE_TAP ||
+             s_detail_trigger == DETAIL_DOUBLE_TAP ||
+             s_detail_trigger == DETAIL_FLICK ||
+             (s_anim_trigger == ANIM_TRIG_WRIST && s_anim_rate > 0)) {
+    target_mode = ACCEL_MODE_10HZ;
+  }
 
-  if (need_accel && !s_accel_subscribed) {
+  if (target_mode == s_accel_mode) return;
+
+  if (s_accel_mode != ACCEL_MODE_OFF) {
+    accel_tap_service_unsubscribe();
+    accel_data_service_unsubscribe();
+    s_accel_mode = ACCEL_MODE_OFF;
     s_accel_has_prev = false;
+    s_accel_has_prev2 = false;
     s_pending_tap = false;
+  }
+
+  if (target_mode == ACCEL_MODE_BEZEL) {
+    accel_service_set_sampling_rate(ACCEL_SAMPLING_50HZ);
+    accel_data_service_subscribe(BEZEL_ACCEL_BATCH_SIZE, accel_data_handler);
+    accel_tap_service_subscribe(tap_supplement_cb);
+    s_accel_mode = ACCEL_MODE_BEZEL;
+    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_GESTURE accel_on mode=bezel_50hz batch=%d detail=%d",
+            BEZEL_ACCEL_BATCH_SIZE, s_detail_trigger);
+  } else if (target_mode == ACCEL_MODE_10HZ) {
     accel_service_set_sampling_rate(ACCEL_SAMPLING_10HZ);
     accel_data_service_subscribe(ACCEL_BATCH_SIZE, accel_data_handler);
     accel_tap_service_subscribe(tap_supplement_cb);
-    s_accel_subscribed = true;
-    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_GESTURE accel_on detail=%d anim_trig=%d",
-            s_detail_trigger, s_anim_trigger);
-  } else if (!need_accel && s_accel_subscribed) {
-    accel_tap_service_unsubscribe();
-    accel_data_service_unsubscribe();
-    s_accel_subscribed = false;
-    s_accel_has_prev = false;
-    s_pending_tap = false;
+    s_accel_mode = ACCEL_MODE_10HZ;
+    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_GESTURE accel_on mode=10hz batch=%d detail=%d anim_trig=%d",
+            ACCEL_BATCH_SIZE, s_detail_trigger, s_anim_trigger);
+  } else {
     APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_GESTURE accel_off");
   }
 }
 
 static void apply_detail_trigger(void) {
   s_pending_tap = false;
-  s_chord_up_ms = 0;
-  s_chord_down_ms = 0;
   if (s_win) window_set_click_config_provider(s_win, main_click_provider);
   if (s_detail_win) window_set_click_config_provider(s_detail_win, main_click_provider);
   sync_accel_subscriptions();
@@ -2011,7 +2050,11 @@ static void init(void) {
     s_data_refresh = normalize_data_refresh(persist_read_int(PERSIST_DATA_REFRESH));
   }
   if (persist_exists(PERSIST_DETAIL_TRIGGER)) {
-    s_detail_trigger = normalize_detail_trigger(persist_read_int(PERSIST_DETAIL_TRIGGER));
+    int raw = persist_read_int(PERSIST_DETAIL_TRIGGER);
+    s_detail_trigger = normalize_detail_trigger(raw);
+    if (s_detail_trigger != raw) {
+      persist_write_int(PERSIST_DETAIL_TRIGGER, s_detail_trigger);
+    }
   }
 
   s_win = window_create();
@@ -2050,10 +2093,10 @@ static void init(void) {
 static void deinit(void) {
   stop_anim_timers();
   app_focus_service_unsubscribe();
-  if (s_accel_subscribed) {
+  if (s_accel_mode != ACCEL_MODE_OFF) {
     accel_tap_service_unsubscribe();
     accel_data_service_unsubscribe();
-    s_accel_subscribed = false;
+    s_accel_mode = ACCEL_MODE_OFF;
   }
   tick_timer_service_unsubscribe();
   layer_destroy(s_scene);

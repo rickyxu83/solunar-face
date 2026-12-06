@@ -39,6 +39,21 @@ function loadSavedRefreshMin() {
   return DEFAULT_REFRESH_MIN;
 }
 
+function migrateRetiredSettings() {
+  try {
+    var raw = localStorage.getItem('clay-settings');
+    if (!raw) return;
+    var parsed = JSON.parse(raw);
+    if (parsed && String(parsed.DetailTrigger) === '8') {
+      // v0.1.5: retired Up+Down chord ('8') falls back to default Select short ('0')
+      parsed.DetailTrigger = '0';
+      localStorage.setItem('clay-settings', JSON.stringify(parsed));
+    }
+  } catch (e) {
+    // ignore storage errors
+  }
+}
+
 /* ------------------------------------------------------------------ Clay --- */
 
 var clayConfig = [
@@ -71,14 +86,14 @@ var clayConfig = [
         type: 'select',
         messageKey: 'DetailTrigger',
         label: '详情页触发方式 / Detail page trigger',
-        description: '自选打开/关闭详情页的按键或手势，未选中的输入不响应；若按键被系统或快捷启动占用，请改选手势（敲一下/敲两下/甩腕）。 / Choose the button or gesture to toggle the detail page. Unselected inputs are ignored; pick a gesture if buttons are owned by Pebble OS or Quick Launch.',
+        description: '自选打开/关闭详情页的按键或手势，未选中的输入不响应；若按键被系统或快捷启动占用，请改选手势（敲边框/敲一下/敲两下/甩腕）。 / Choose the button or gesture to toggle the detail page. Unselected inputs are ignored; pick a gesture (Bezel tap / Single tap / Double tap / Wrist flick) if buttons are owned by Pebble OS or Quick Launch.',
         defaultValue: '0',
         options: [
           { label: 'Select 短按（默认） / Select short (Default)', value: '0' },
           { label: 'Select 长按 / Select long press', value: '1' },
           { label: 'Up 短按 / Up short press', value: '2' },
           { label: 'Down 短按 / Down short press', value: '3' },
-          { label: '上下同时按 / Up+Down chord', value: '8' },
+          { label: '敲边框 / Bezel tap', value: '9' },
           { label: '敲一下 / Single tap', value: '4' },
           { label: '敲两下 / Double tap', value: '5' },
           { label: '甩腕 / Wrist flick', value: '6' },
@@ -138,6 +153,7 @@ var clayConfig = [
   }
 ];
 
+migrateRetiredSettings();
 var clay = new Clay(clayConfig);
 
 /* ---------------------------------------------------------- Open-Meteo --- */
