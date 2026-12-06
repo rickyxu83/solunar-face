@@ -122,16 +122,17 @@ enum {
 #define BEZEL_TAIL_MAX_JERK      160   // mg max L1 jerk at +80..+100 ms (must decay quickly)
 #define BEZEL_MIN_COS_ANGLE      0.951 // cos(18 deg): max gravity rotation across ~220 ms event window
 
-// Smart Raise Light (v0.1.15 Suunto Core Like v0.9.28 port; v0.1.19 Path A full-vector cone):
-// dual-path detection on the 50 Hz accelerometer stream (shared cooldown).
+// Smart Raise Light (v0.1.15 Suunto Core Like v0.9.28 port; v0.1.19–0.1.22 tuning):
+// dual-path detection on the 50 Hz accelerometer stream (single arbiter + global cooldown).
 // Path A (primary, standing/sitting): full-vector viewing cone centered at
 //   V_std = (0, -342, -940) (20 deg pitch toward viewer, symmetric in X):
-//   exit/re-arm >= 38/45/52 deg -> enter <= 24/30/36 deg -> settle 120/120/80 ms (anchor dev <= 200 mg).
+//   exit/re-arm >= 38/45/52 deg -> enter <= 24/30/36 deg -> drift-bounded hold
+//   (total angular drift < 5 deg across 200/160/120 ms hold window; transit veto).
 // Path B (secondary, lying down; disabled in Conservative tier):
 //   relative rotation vs a still-window-refreshed baseline (8 samples, L1 drift <= 40 mg,
-//   outside viewing pose only) that freezes on rotation start, then 3-stage confirmation (v0.1.21):
-//   (1) >= 24/22 deg within 2 s, (2) wait for motion end (L1 delta <= 100 mg x2, max 300 ms),
-//   (3) 0.40 s confirmation window (20 samples): RMS >= 25 mg AND no 160 ms dead-still slice (< 10 mg).
+//   outside viewing pose only) that freezes on rotation start, then 3-stage confirmation:
+//   (1) >= 24/22 deg within 2 s, (2) wait for motion end (continuous >=250 ms quiet + <5 deg drift,
+//   max 600 ms else veto & re-anchor), (3) 0.40 s confirm window: RMS >= 25 mg & no 160 ms dead-still (<10 mg).
 // Deep-sleep pause: while Pebble Health reports HealthActivityRestfulSleep, accel sampling
 //   is fully unsubscribed; restored cleanly on wake.
 // Calls light_enable_interaction() only; NEVER calls light_enable(false).
@@ -141,14 +142,15 @@ enum {
 #define WRA_STD_Y             -342   // -sin(20 deg) * 1000: natural pitch toward viewer
 #define WRA_STD_Z             -940   // -cos(20 deg) * 1000: watch face up toward eyes
 #define WRA_SETTLE_DEV         200
+#define WRA_HOLD_DRIFT_COS  0.9962   // cos(5 deg): max total angular drift across Path A hold window
 #define WRB_STILL_JERK_MG      150
 #define WRB_REFILL_SAMPLES       8
 #define WRB_REFILL_DRIFT_MG     40
 #define WRB_RAISE_WINDOW_MS   2000
 #define WRB_SETTLE_JERK_MG     200
 #define WRB_MOTION_END_JERK_MG 100   // Stage 2: L1 delta below which gross motion/bounce ended
-#define WRB_MOTION_END_QUIET     2   // Stage 2: 2 consecutive quiet samples (40 ms) confirm stop
-#define WRB_MOTION_END_MAX_N    15   // Stage 2: max 300 ms wait (15 * 20 ms) before timeout
+#define WRB_MOTION_END_QUIET    13   // Stage 2: 13 * 20 ms = 260 ms (>= 250 ms) continuous quiet
+#define WRB_MOTION_END_MAX_N    30   // Stage 2: max 600 ms wait (30 * 20 ms); timeout -> veto & re-anchor
 #define WRB_CONFIRM_SAMPLES     20   // Stage 3: 0.40 s confirmation window (20 * 20 ms)
 #define WRB_TREMOR_RMS_MG       25   // Stage 3: whole-window hand-tremor RMS >= 25 mg (unchanged)
 #define WRB_DEAD_SLICE_SAMPLES   8   // Stage 3: ~150 ms dead-still sub-slice (8 * 20 ms = 160 ms)
@@ -190,7 +192,9 @@ static int normalize_raise_sens(int v) {
 }
 
 static int wra_settle_samples(void) {
-  static const int v[3] = { 6, 6, 4 };              // 120 / 120 / 80 ms
+  // v0.1.22 drift-bounded hold window (anchor + N intervals at 50 Hz):
+  // Conservative 200 ms (11) / Normal 160 ms (~150 ms, 9) / Aggressive 120 ms (7)
+  static const int v[3] = { 11, 9, 7 };
   return v[s_raise_sens];
 }
 
@@ -276,13 +280,13 @@ static void diag_record_light(int path) {
 }
 
 // Reply to a diagnostics request from the settings page: counters + pause
-// window + last-8 ring (events as one cstring "MM-DD HH:mm,path,sens;...").
+// window + last-8 ring (events as one cstring "MM-DD HH:mm:ss,path,sens;...").
 static void send_diag(void) {
   time_t now = time(NULL);
   int32_t day = (int32_t)(now / 86400);
   int32_t ta = (day == s_diag.today_day) ? s_diag.today_a : 0;
   int32_t tb = (day == s_diag.today_day) ? s_diag.today_b : 0;
-  char ev[160];
+  char ev[180];
   int off = 0;
   ev[0] = '\0';
   int n = s_diag.ev_n;
@@ -290,8 +294,8 @@ static void send_diag(void) {
     int idx = (s_diag.ev_head - 1 - k + 16) % 8;
     time_t t = (time_t)s_diag.ev_time[idx];
     struct tm *tmv = localtime(&t);
-    off += snprintf(ev + off, sizeof(ev) - off, "%02d-%02d %02d:%02d,%d,%d;",
-                    tmv->tm_mon + 1, tmv->tm_mday, tmv->tm_hour, tmv->tm_min,
+    off += snprintf(ev + off, sizeof(ev) - off, "%02d-%02d %02d:%02d:%02d,%d,%d;",
+                    tmv->tm_mon + 1, tmv->tm_mday, tmv->tm_hour, tmv->tm_min, tmv->tm_sec,
                     (int)s_diag.ev_path[idx], (int)s_diag.ev_sens[idx]);
   }
   APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_DIAG send a=%d b=%d sleep=%d p0=%lu p1=%lu n=%d ev=%s",
@@ -384,11 +388,12 @@ static BezelCandidate s_bezel_cand;
 static bool s_pa_armed = false;
 static int s_pa_settle = 0;
 static int16_t s_pa_rx = 0, s_pa_ry = 0, s_pa_rz = 0;
-// Path B: relative rotation vs a still-window-refreshed resting baseline + 3-stage confirmation (v0.1.21)
+static uint64_t s_pa_anchor_ms = 0;
+// Path B: relative rotation vs a still-window-refreshed resting baseline + 3-stage confirmation (v0.1.21/0.1.22)
 enum {
   RB_STAGE_IDLE     = 0,
   RB_STAGE_ROTATE   = 1,  // Stage 1: waiting for >= 24/22 deg within 2 s
-  RB_STAGE_WAIT_END = 2,  // Stage 2: waiting for motion/bounce end (<= 100 mg x2, max 300 ms)
+  RB_STAGE_WAIT_END = 2,  // Stage 2: waiting for continuous >=250 ms quiet + <5 deg drift (max 600 ms)
   RB_STAGE_CONFIRM  = 3   // Stage 3: 0.40 s tremor window w/ 160 ms dead-still veto (< 10 mg)
 };
 static bool s_rb_valid = false;
@@ -399,6 +404,7 @@ static int s_rb_stage = RB_STAGE_IDLE;
 static uint64_t s_rb_start_ms = 0;
 static int s_rb_wait_n = 0;
 static int s_rb_wait_quiet = 0;
+static int16_t s_rb_qx = 0, s_rb_qy = 0, s_rb_qz = 0;   // Stage 2 quiet-window anchor
 static uint64_t s_rb_motion_end_ms = 0;
 static int32_t s_rb_conf_d2[WRB_CONFIRM_SAMPLES];
 static int s_rb_conf_n = 0;
@@ -2599,6 +2605,7 @@ static void rb_reset_confirm(void) {
   s_rb_stage = RB_STAGE_IDLE;
   s_rb_wait_n = 0;
   s_rb_wait_quiet = 0;
+  s_rb_qx = 0; s_rb_qy = 0; s_rb_qz = 0;
   s_rb_motion_end_ms = 0;
   s_rb_conf_n = 0;
   s_rb_conf_sumsq = 0;
@@ -2608,6 +2615,7 @@ static void smart_raise_reset(void) {
   s_pa_armed = false;
   s_pa_settle = 0;
   s_pa_rx = 0; s_pa_ry = 0; s_pa_rz = 0;
+  s_pa_anchor_ms = 0;
   s_rb_valid = false;
   s_rb_bx = 0; s_rb_by = 0; s_rb_bz = 0;
   s_rb_still = 0;
@@ -2747,7 +2755,7 @@ static int step_smart_raise_light(int16_t x, int16_t y, int16_t z,
          abs((int)z - 2 * (int)s_prev_z + (int)s_prev2_z);
   }
 
-  // ---- Path A: full-vector viewing cone (区外重武装 -> 进入锥区 -> 停稳 -> 点亮) ----
+  // ---- Path A: full-vector viewing cone + drift-bounded hold / transit veto (v0.1.22) ----
   double pa_cos = vec_cos_angle(x, y, z, WRA_STD_X, WRA_STD_Y, WRA_STD_Z);
   if (pa_cos <= wra_exit_cos()) {
     s_pa_armed = true;
@@ -2755,19 +2763,27 @@ static int step_smart_raise_light(int16_t x, int16_t y, int16_t z,
   } else if (s_pa_armed && pa_cos >= wra_enter_cos()) {
     if (s_pa_settle == 0) {
       s_pa_rx = x; s_pa_ry = y; s_pa_rz = z;
+      s_pa_anchor_ms = sample64;
       s_pa_settle = 1;
     } else {
       int adev = abs((int)x - (int)s_pa_rx) +
                  abs((int)y - (int)s_pa_ry) +
                  abs((int)z - (int)s_pa_rz);
-      if (adev > WRA_SETTLE_DEV) {
+      double drift_cos = vec_cos_angle(s_pa_rx, s_pa_ry, s_pa_rz, x, y, z);
+      if (drift_cos < WRA_HOLD_DRIFT_COS || adev > WRA_SETTLE_DEV) {
+        // Transit / still moving (>= 5 deg angular drift or > 200 mg shock): veto current hold & re-anchor
         s_pa_rx = x; s_pa_ry = y; s_pa_rz = z;
-        s_pa_settle = 1;                       // still moving: re-anchor
+        s_pa_anchor_ms = sample64;
+        s_pa_settle = 1;
       } else if (++s_pa_settle >= wra_settle_samples()) {
+        uint64_t hold_ms = (sample64 >= s_pa_anchor_ms) ? (sample64 - s_pa_anchor_ms) : 0;
         s_pa_armed = false;
         s_pa_settle = 0;
         if (try_fire_smart_light(0, sample64, z, (int)(pa_cos * 1000.0))) {
           lit_path = 1;
+          APP_LOG(APP_LOG_LEVEL_INFO,
+                  "SOLUNAR_LIGHT path_a_hold_delay ms=%lu samples=%d",
+                  (unsigned long)hold_ms, wra_settle_samples());
         }
       }
     }
@@ -2829,16 +2845,33 @@ static int step_smart_raise_light(int16_t x, int16_t y, int16_t z,
     } else {
       s_rb_wait_n++;
       if (wj <= WRB_MOTION_END_JERK_MG) {
-        s_rb_wait_quiet++;
+        if (s_rb_wait_quiet == 0) {
+          s_rb_qx = x; s_rb_qy = y; s_rb_qz = z;
+          s_rb_wait_quiet = 1;
+        } else if (vec_cos_angle(s_rb_qx, s_rb_qy, s_rb_qz, x, y, z) >= WRA_HOLD_DRIFT_COS) {
+          s_rb_wait_quiet++;
+        } else {
+          // Still sweeping >= 5 deg across the quiet window: motion has NOT ended yet
+          s_rb_qx = x; s_rb_qy = y; s_rb_qz = z;
+          s_rb_wait_quiet = 1;
+        }
       } else {
         s_rb_wait_quiet = 0;
       }
-      if (s_rb_wait_quiet >= WRB_MOTION_END_QUIET || s_rb_wait_n >= WRB_MOTION_END_MAX_N) {
-        // Stage 2 done -> Stage 3: start fresh 0.40 s tremor confirmation window
+
+      if (s_rb_wait_quiet >= WRB_MOTION_END_QUIET) {
+        // Stage 2 done (continuous >=250 ms quiet + <5 deg drift) -> Stage 3: fresh 0.40 s confirm window
         s_rb_stage = RB_STAGE_CONFIRM;
         s_rb_motion_end_ms = sample64;
         s_rb_conf_n = 0;
         s_rb_conf_sumsq = 0;
+      } else if (s_rb_wait_n >= WRB_MOTION_END_MAX_N) {
+        // Stage 2 timeout (600 ms without motion end): veto trigger & hand off to baseline refresh
+        rb_reset_confirm();
+        s_rb_valid = false;
+        s_rb_wx = x; s_rb_wy = y; s_rb_wz = z;
+        s_rb_still = 1;
+        APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_LIGHT path_b_wait_timeout sens=%d", s_raise_sens);
       }
     }
   } else if (s_rb_stage == RB_STAGE_CONFIRM) {
@@ -3508,7 +3541,7 @@ static void init(void) {
 
   app_message_register_inbox_received(inbox);
   app_message_register_inbox_dropped(in_drop);
-  app_message_open(512, 256);
+  app_message_open(512, 300);
 
   tick_timer_service_subscribe(MINUTE_UNIT, minute_tick_cb);
 
