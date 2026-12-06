@@ -1,0 +1,63 @@
+{
+  "author": "Ricky Xu",
+  "dependencies": {
+    "@rebble/clay": "^1.0.6"
+  },
+  "keywords": ["pebble-app"],
+  "name": "solunar-face",
+  "private": true,
+  "version": "0.1.0",
+  "pebble": {
+    "capabilities": ["configurable"],
+    "displayName": "Solunar",
+    "messageKeys": [
+      "Invert",
+      "PressureShow",
+      "DataDate",
+      "MoonAgeX100",
+      "MoonIllum",
+      "MoonPhaseIdx",
+      "SunriseMin",
+      "SunsetMin",
+      "Major1Start",
+      "Major1End",
+      "Major2Start",
+      "Major2End",
+      "Minor1Start",
+      "Minor1End",
+      "Minor2Start",
+      "Minor2End",
+      "MoonriseMin",
+      "MoonsetMin",
+      "TransitUpMin",
+      "TransitDownMin",
+      "Score",
+      "PressHPaX10",
+      "PressTrend",
+      "PressValid",
+      "WeatherCode",
+      "WeatherValid"
+    ],
+    "sdkVersion": "3",
+    "targetPlatforms": ["emery", "gabbro"],
+    "usesPermissions": [
+      {
+        "name": "Location",
+        "reason": "To compute sunrise/sunset and solunar fishing periods for your position.",
+        "required": false
+      },
+      {
+        "name": "Internet",
+        "reason": "To fetch current weather and barometric pressure from Open-Meteo.",
+        "required": false
+      }
+    ],
+    "uuid": "dddc7dcb-fd9b-41d9-bac2-5a32b78af4e6",
+    "watchapp": {
+      "watchface": true
+    },
+    "resources": {
+      "media": []
+    }
+  }
+}

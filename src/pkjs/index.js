@@ -1,0 +1,156 @@
+/**
+ * Solunar watchface PKJS.
+ *
+ * Computes moon phase / sun times / solunar periods / score locally (see
+ * solunar.js), and fetches pressure + current weather from Open-Meteo.
+ * Everything sent to the watch is really computed or fetched — never faked.
+ *
+ * If geolocation fails nothing is sent: the watch then keeps showing its last
+ * cached data as stale ("--") instead of pretending.
+ */
+
+'use strict';
+
+var Clay = require('@rebble/clay');
+var sol = require('./solunar');
+
+var REFRESH_MS = 30 * 60 * 1000;
+
+/* ------------------------------------------------------------------ Clay --- */
+
+var clayConfig = [
+  {
+    type: 'heading',
+    defaultValue: 'Solunar 设置 / Settings'
+  },
+  {
+    type: 'toggle',
+    messageKey: 'Invert',
+    label: '反色 / Invert',
+    description: '仅作用于时间框、状态条与详情页文字区；像素场景保持彩色。 / Affects the HUD box, status strip and detail page only; the pixel scene stays colored.',
+    defaultValue: false
+  },
+  {
+    type: 'toggle',
+    messageKey: 'PressureShow',
+    label: '气压显示 / Show pressure',
+    description: '在详情页显示气压与近 3 小时趋势（获取失败时自动隐藏）。 / Show barometric pressure and 3h trend on the detail page (hidden automatically when fetch fails).',
+    defaultValue: true
+  }
+];
+
+var clay = new Clay(clayConfig, function(minified) {
+  return function() {
+    // Clay-generated page is plain text; nothing to translate for v1.
+  };
+}());
+
+/* ---------------------------------------------------------- Open-Meteo --- */
+
+// Map Open-Meteo weather_code to our tiny enum: 0 clear, 1 cloudy, 2 rain, 3 snow.
+function mapWeather(code) {
+  if (code === 0 || code === 1) return 0;
+  if (code === 2 || code === 3 || code === 45 || code === 48) return 1;
+  if ((code >= 51 && code <= 67) || (code >= 80 && code <= 82) ||
+      code >= 95) return 2;
+  if ((code >= 71 && code <= 77) || code === 85 || code === 86) return 3;
+  return 1;
+}
+
+function fetchWeatherPressure(lat, lng, cb) {
+  var url = 'https://api.open-meteo.com/v1/forecast?latitude=' +
+    lat.toFixed(3) + '&longitude=' + lng.toFixed(3) +
+    '&current=weather_code,pressure_msl' +
+    '&hourly=pressure_msl&past_hours=3&forecast_hours=1&timezone=auto';
+  var xhr = new XMLHttpRequest();
+  xhr.timeout = 15000;
+  xhr.onload = function() {
+    if (xhr.status < 200 || xhr.status >= 300) { cb(null); return; }
+    try {
+      var data = JSON.parse(this.responseText);
+      var out = {};
+      if (data.current && typeof data.current.weather_code === 'number') {
+        out.WeatherCode = mapWeather(data.current.weather_code);
+        out.WeatherValid = 1;
+      } else {
+        out.WeatherCode = 0;
+        out.WeatherValid = 0;
+      }
+      if (data.current && typeof data.current.pressure_msl === 'number') {
+        out.PressHPaX10 = Math.round(data.current.pressure_msl * 10);
+        // 3h trend from hourly array (last = current hour, first = 3h ago)
+        var trend = 0; // 0 steady, 1 up, 2 down
+        if (data.hourly && data.hourly.pressure_msl &&
+            data.hourly.pressure_msl.length >= 2) {
+          var arr = data.hourly.pressure_msl;
+          var first = arr[0];
+          var last = arr[arr.length - 1];
+          if (typeof first === 'number' && typeof last === 'number') {
+            var d = last - first;
+            if (d > 1) trend = 1;
+            else if (d < -1) trend = 2;
+          }
+        }
+        out.PressTrend = trend;
+        out.PressValid = 1;
+      } else {
+        out.PressHPaX10 = 0;
+        out.PressTrend = 0;
+        out.PressValid = 0;
+      }
+      cb(out);
+    } catch (e) {
+      cb(null);
+    }
+  };
+  xhr.onerror = function() { cb(null); };
+  xhr.ontimeout = function() { cb(null); };
+  xhr.open('GET', url, true);
+  xhr.send();
+}
+
+/* ------------------------------------------------------------ pipeline --- */
+
+function sendDict(dict) {
+  Pebble.sendAppMessage(dict, function() {
+    console.log('Solunar data sent');
+  }, function(e) {
+    console.log('Solunar send failed: ' + JSON.stringify(e));
+  });
+}
+
+function refresh() {
+  navigator.geolocation.getCurrentPosition(function(pos) {
+    var lat = pos.coords.latitude;
+    var lng = pos.coords.longitude;
+    var dict = sol.computeAll(new Date(), lat, lng);
+    fetchWeatherPressure(lat, lng, function(wp) {
+      if (wp) {
+        dict.WeatherCode = wp.WeatherCode;
+        dict.WeatherValid = wp.WeatherValid;
+        dict.PressHPaX10 = wp.PressHPaX10;
+        dict.PressTrend = wp.PressTrend;
+        dict.PressValid = wp.PressValid;
+      } else {
+        // Fetch failed: keep weather unknown (watch treats as clear) and
+        // hide pressure entirely. No fake values.
+        dict.WeatherCode = 0;
+        dict.WeatherValid = 0;
+        dict.PressHPaX10 = 0;
+        dict.PressTrend = 0;
+        dict.PressValid = 0;
+      }
+      sendDict(dict);
+    });
+  }, function(err) {
+    // No location: send nothing. Watch keeps last cache and shows "--" for
+    // stale location-dependent data instead of inventing values.
+    console.log('Solunar: geolocation failed, not sending: ' +
+                JSON.stringify(err));
+  }, { timeout: 15000, maximumAge: 600000 });
+}
+
+Pebble.addEventListener('ready', function() {
+  refresh();
+  setInterval(refresh, REFRESH_MS);
+});
