@@ -122,10 +122,11 @@ enum {
 #define BEZEL_TAIL_MAX_JERK      160   // mg max L1 jerk at +80..+100 ms (must decay quickly)
 #define BEZEL_MIN_COS_ANGLE      0.951 // cos(18 deg): max gravity rotation across ~220 ms event window
 
-// Smart Raise Light (v0.1.15, ported verbatim from Suunto Core Like v0.9.28):
+// Smart Raise Light (v0.1.15 Suunto Core Like v0.9.28 port; v0.1.19 Path A full-vector cone):
 // dual-path detection on the 50 Hz accelerometer stream (shared cooldown).
-// Path A (primary, standing/sitting): absolute pose machine
-//   away (z >= -350 mg) -> view (z <= -580 mg) -> settle 120/120/80 ms (anchor dev <= 200 mg).
+// Path A (primary, standing/sitting): full-vector viewing cone centered at
+//   V_std = (0, -342, -940) (20 deg pitch toward viewer, symmetric in X):
+//   exit/re-arm >= 38/45/52 deg -> enter <= 24/30/36 deg -> settle 120/120/80 ms (anchor dev <= 200 mg).
 // Path B (secondary, lying down; disabled in Conservative tier):
 //   relative rotation vs a still-window-refreshed baseline (8 samples, L1 drift <= 40 mg,
 //   outside viewing pose only) that freezes on rotation start: >= 30/22 deg within 2 s,
@@ -135,6 +136,9 @@ enum {
 // Calls light_enable_interaction() only; NEVER calls light_enable(false).
 #define WRA_AWAY_Z_MIN        -350
 #define WRA_VIEW_Z_MAX        -580
+#define WRA_STD_X                0
+#define WRA_STD_Y             -342   // -sin(20 deg) * 1000: natural pitch toward viewer
+#define WRA_STD_Z             -940   // -cos(20 deg) * 1000: watch face up toward eyes
 #define WRA_SETTLE_DEV         200
 #define WRB_STILL_JERK_MG      150
 #define WRB_REFILL_SAMPLES       8
@@ -181,6 +185,18 @@ static int normalize_raise_sens(int v) {
 
 static int wra_settle_samples(void) {
   static const int v[3] = { 6, 6, 4 };              // 120 / 120 / 80 ms
+  return v[s_raise_sens];
+}
+
+static double wra_enter_cos(void) {
+  // Full-vector Path A enter half-angle: Conservative 24 deg / Normal 30 deg / Aggressive 36 deg
+  static const double v[3] = { 0.9135, 0.8660, 0.8090 };
+  return v[s_raise_sens];
+}
+
+static double wra_exit_cos(void) {
+  // Full-vector Path A exit/re-arm half-angle (+14..16 deg hysteresis): 38 / 45 / 52 deg
+  static const double v[3] = { 0.7880, 0.7071, 0.6157 };
   return v[s_raise_sens];
 }
 
@@ -2685,11 +2701,12 @@ static int step_smart_raise_light(int16_t x, int16_t y, int16_t z,
     if (s_d2_count < WRB_TREMOR_SAMPLES) s_d2_count++;
   }
 
-  // ---- Path A: absolute pose machine (垂臂 -> 观看 -> 停稳) ----
-  if (z >= WRA_AWAY_Z_MIN) {
+  // ---- Path A: full-vector viewing cone (区外重武装 -> 进入锥区 -> 停稳 -> 点亮) ----
+  double pa_cos = vec_cos_angle(x, y, z, WRA_STD_X, WRA_STD_Y, WRA_STD_Z);
+  if (pa_cos <= wra_exit_cos()) {
     s_pa_armed = true;
     s_pa_settle = 0;
-  } else if (s_pa_armed && z <= WRA_VIEW_Z_MAX) {
+  } else if (s_pa_armed && pa_cos >= wra_enter_cos()) {
     if (s_pa_settle == 0) {
       s_pa_rx = x; s_pa_ry = y; s_pa_rz = z;
       s_pa_settle = 1;
@@ -2709,12 +2726,15 @@ static int step_smart_raise_light(int16_t x, int16_t y, int16_t z,
           light_enable_interaction();
           lit_path = 1;
           APP_LOG(APP_LOG_LEVEL_INFO,
-                  "SOLUNAR_LIGHT trigger path=A sens=%d z=%d", s_raise_sens, (int)z);
+                  "SOLUNAR_LIGHT trigger path=A sens=%d z=%d cos1000=%d",
+                  s_raise_sens, (int)z, (int)(pa_cos * 1000.0));
         } else {
           APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_LIGHT cooldown_skip path=A sens=%d", s_raise_sens);
         }
       }
     }
+  } else {
+    s_pa_settle = 0;                           // hysteresis band: wait for clean enter or exit
   }
 
   // ---- Path B: relative rotation vs still-window-refreshed baseline ----
