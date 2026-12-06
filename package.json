@@ -6,7 +6,7 @@
   "keywords": ["pebble-app"],
   "name": "solunar-face",
   "private": true,
-  "version": "0.1.17",
+  "version": "0.1.18",
   "pebble": {
     "capabilities": ["configurable"],
     "displayName": "Solunar Cove",
@@ -47,7 +47,15 @@
       "RaiseSensitivity",
       "SleepPause",
       "AnimDuration",
-      "Lang"
+      "Lang",
+      "DiagRequest",
+      "DiagTodayA",
+      "DiagTodayB",
+      "DiagSleepLast",
+      "DiagPauseStart",
+      "DiagPauseEnd",
+      "DiagEvents",
+      "DiagClear"
     ],
     "sdkVersion": "3",
     "targetPlatforms": ["emery", "gabbro"],

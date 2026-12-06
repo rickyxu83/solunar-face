@@ -82,6 +82,8 @@ static bool wx_is_choppy(int w) {
 #define PERSIST_SLEEP_PAUSE     10  // v0.1.15: 0 off, 1 pause in deep sleep (default)
 #define PERSIST_ANIM_DURATION   11  // v0.1.16: 5, 8 (default), 15 seconds, or 0 (until look away)
 #define PERSIST_LANG            12  // v0.1.17: LangId 0..13 (default LANG_EN until saved via Clay)
+#define PERSIST_DIAG            13  // v0.1.18: Smart Raise Light diagnostics (Suunto v0.9.28 port)
+#define DIAG_MAGIC              0xD1A6028u
 
 enum {
   ANIM_MODE_OFF     = 0,
@@ -101,6 +103,8 @@ enum {
 // guardrail (<= 26 deg), and 900 ms cooldown.
 // Also feeds gaze viewing-pose animation (AnimMode = While looking) & Smart Raise Light.
 #define TOGGLE_COOLDOWN_MS       900   // lockout after toggle so bounce cannot re-trigger
+#define TAP_VIEW_GRACE_MS        1500  // Defense 3: allow opening detail up to 1.5 s after viewing pose
+#define DETAIL_AUTO_EXIT_MS      5000  // Defense 4: auto-exit detail page after 5 s continuously away
 #define WRIST_VIEW_Z_MAX        -580   // watch face roughly facing viewer (mg)
 #define WRIST_AWAY_Z_MIN        -350   // watch tilted away from viewer (mg)
 
@@ -190,6 +194,99 @@ static uint32_t wr_cooldown_ms(void) {
   return v[s_raise_sens];
 }
 
+// ---- v0.1.18 Smart Raise Light diagnostics (verbatim port of Suunto v0.9.28) ----
+typedef struct {
+  uint32_t magic;
+  int32_t today_a;        // today's lights via Path A
+  int32_t today_b;        // today's lights via Path B
+  int32_t today_day;      // epoch day of the today counters
+  int32_t sleep_cur;      // lights during the ongoing Health sleep session
+  int32_t sleep_last;     // lights during the last completed sleep session
+  uint32_t pause_start;   // last deep-sleep pause begin (epoch)
+  uint32_t pause_end;     // last deep-sleep pause end (epoch)
+  uint32_t ev_time[8];    // ring, newest at (ev_head-1)
+  uint8_t ev_path[8];     // 0=A, 1=B
+  uint8_t ev_sens[8];     // sensitivity tier at the time
+  uint8_t ev_head;        // next write index
+  uint8_t ev_n;           // valid entries (<=8)
+} DiagState;
+
+static DiagState s_diag;
+static bool s_diag_in_sleep = false;
+
+static void diag_save(void) {
+  persist_write_data(PERSIST_DIAG, &s_diag, sizeof(s_diag));
+}
+
+static void diag_clear(void) {
+  memset(&s_diag, 0, sizeof(s_diag));
+  s_diag.magic = DIAG_MAGIC;
+  diag_save();
+  APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_DIAG clear");
+}
+
+static void diag_load(void) {
+  if (persist_read_data(PERSIST_DIAG, &s_diag, sizeof(s_diag)) != (int)sizeof(s_diag) ||
+      s_diag.magic != DIAG_MAGIC) {
+    memset(&s_diag, 0, sizeof(s_diag));
+    s_diag.magic = DIAG_MAGIC;
+  }
+}
+
+// Called ONLY where light_enable_interaction() actually fires. path: 0=A, 1=B.
+static void diag_record_light(int path) {
+  time_t now = time(NULL);
+  int32_t day = (int32_t)(now / 86400);
+  if (day != s_diag.today_day) {
+    s_diag.today_day = day;
+    s_diag.today_a = 0;
+    s_diag.today_b = 0;
+  }
+  if (path == 0) s_diag.today_a++; else s_diag.today_b++;
+  if (s_diag_in_sleep) s_diag.sleep_cur++;
+  int i = s_diag.ev_head;
+  s_diag.ev_time[i] = (uint32_t)now;
+  s_diag.ev_path[i] = (uint8_t)path;
+  s_diag.ev_sens[i] = (uint8_t)s_raise_sens;
+  s_diag.ev_head = (uint8_t)((i + 1) % 8);
+  if (s_diag.ev_n < 8) s_diag.ev_n++;
+  diag_save();
+}
+
+// Reply to a diagnostics request from the settings page: counters + pause
+// window + last-8 ring (events as one cstring "MM-DD HH:mm,path,sens;...").
+static void send_diag(void) {
+  time_t now = time(NULL);
+  int32_t day = (int32_t)(now / 86400);
+  int32_t ta = (day == s_diag.today_day) ? s_diag.today_a : 0;
+  int32_t tb = (day == s_diag.today_day) ? s_diag.today_b : 0;
+  char ev[160];
+  int off = 0;
+  ev[0] = '\0';
+  int n = s_diag.ev_n;
+  for (int k = 0; k < n && off < (int)sizeof(ev) - 24; k++) {
+    int idx = (s_diag.ev_head - 1 - k + 16) % 8;
+    time_t t = (time_t)s_diag.ev_time[idx];
+    struct tm *tmv = localtime(&t);
+    off += snprintf(ev + off, sizeof(ev) - off, "%02d-%02d %02d:%02d,%d,%d;",
+                    tmv->tm_mon + 1, tmv->tm_mday, tmv->tm_hour, tmv->tm_min,
+                    (int)s_diag.ev_path[idx], (int)s_diag.ev_sens[idx]);
+  }
+  APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_DIAG send a=%d b=%d sleep=%d p0=%lu p1=%lu n=%d ev=%s",
+          (int)ta, (int)tb, (int)s_diag.sleep_last,
+          (unsigned long)s_diag.pause_start, (unsigned long)s_diag.pause_end, n, ev);
+  DictionaryIterator *iter;
+  if (app_message_outbox_begin(&iter) == APP_MSG_OK) {
+    dict_write_int32(iter, MESSAGE_KEY_DiagTodayA, ta);
+    dict_write_int32(iter, MESSAGE_KEY_DiagTodayB, tb);
+    dict_write_int32(iter, MESSAGE_KEY_DiagSleepLast, s_diag.sleep_last);
+    dict_write_uint32(iter, MESSAGE_KEY_DiagPauseStart, s_diag.pause_start);
+    dict_write_uint32(iter, MESSAGE_KEY_DiagPauseEnd, s_diag.pause_end);
+    dict_write_cstring(iter, MESSAGE_KEY_DiagEvents, ev);
+    app_message_outbox_send();
+  }
+}
+
 static Window *s_win;
 static Window *s_detail_win;
 static Layer *s_scene;
@@ -207,6 +304,16 @@ static bool s_gaze_viewing = false;
 static bool s_interact_active = false;
 static int s_gaze_view_cnt = 0;
 static int s_gaze_away_cnt = 0;
+
+// Viewing-pose tracking for Defense 3 (tap pose gate) & Defense 4 (detail auto-exit):
+// reuses s_gaze_viewing (Path A hysteresis) + s_b_viewing (Path B lying-down raise).
+static bool s_b_viewing = false;
+static int32_t s_b_vx = 0, s_b_vy = 0, s_b_vz = 0;
+static int s_b_away_cnt = 0;
+static uint64_t s_last_view_ms = 0;
+static uint64_t s_last_sample_ms = 0;
+static AppTimer *s_detail_exit_timer = NULL;
+static bool s_auto_exiting_detail = false;
 
 static double anim_phase_sec(void) {
   return (double)s_phase_ticks * 0.25;
@@ -228,6 +335,7 @@ typedef struct {
   bool active;
   bool from_hw_tap;
   bool short_passed;                     // passed +100 ms waveform check, verifying +300 ms guardrail
+  uint64_t onset_ms;                     // tap onset timestamp in sample_ms domain (for Defense 3 grace window)
   int32_t guard_pre300_x, guard_pre300_y, guard_pre300_z; // -320..-280 ms pre-guardrail gravity
   int32_t guard_pre180_x, guard_pre180_y, guard_pre180_z; // -200..-160 ms mid pre-guardrail gravity
   int32_t pre_ax, pre_ay, pre_az;        // pre-event anchor gravity (-160..-120 ms)
@@ -2336,8 +2444,60 @@ static void trigger_interact_window(const char *reason) {
   }
 }
 
+static bool is_viewing_pose(void) {
+  return s_accel_subscribed && (s_gaze_viewing || s_b_viewing);
+}
+
+static void cancel_detail_exit_timer(void) {
+  if (s_detail_exit_timer) {
+    app_timer_cancel(s_detail_exit_timer);
+    s_detail_exit_timer = NULL;
+  }
+}
+
+static void detail_auto_exit_cb(void *data) {
+  (void)data;
+  s_detail_exit_timer = NULL;
+  if (!s_accel_subscribed) return; // deep-sleep pause: pose unknown
+  if (is_viewing_pose()) return;
+  if (window_stack_get_top_window() == s_detail_win) {
+    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_DETAIL auto_exit reason=away_5s");
+    s_auto_exiting_detail = true;
+    window_stack_pop(true);
+  }
+}
+
+static void sync_detail_auto_exit(const char *reason) {
+  if (window_stack_get_top_window() != s_detail_win) {
+    cancel_detail_exit_timer();
+    return;
+  }
+  if (!s_accel_subscribed) {
+    if (s_detail_exit_timer) {
+      cancel_detail_exit_timer();
+      APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_DETAIL exit_timer_pause reason=%s", reason);
+    }
+    return;
+  }
+  if (is_viewing_pose()) {
+    if (s_detail_exit_timer) {
+      cancel_detail_exit_timer();
+      APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_DETAIL exit_timer_reset reason=%s", reason);
+    }
+  } else {
+    if (!s_detail_exit_timer) {
+      s_detail_exit_timer = app_timer_register(DETAIL_AUTO_EXIT_MS, detail_auto_exit_cb, NULL);
+      APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_DETAIL exit_timer_arm ms=%d reason=%s",
+              DETAIL_AUTO_EXIT_MS, reason);
+    }
+  }
+}
+
 static void on_gaze_enter(void) {
   cancel_away_timer();
+  s_b_viewing = false;
+  s_b_away_cnt = 0;
+  sync_detail_auto_exit("gaze_view");
   if (s_anim_mode == ANIM_MODE_LOOKING && window_stack_get_top_window() == s_win) {
     start_anim_playing("gaze_view", false);
   }
@@ -2346,6 +2506,7 @@ static void on_gaze_enter(void) {
 static void on_gaze_leave(void) {
   // User actively lowered wrist away: drop any fallback interact window and freeze after ~1.5 s
   cancel_interact_timer();
+  sync_detail_auto_exit("gaze_away");
   if (s_anim_playing && !s_away_timer) {
     s_away_timer = app_timer_register(GAZE_AWAY_FREEZE_MS, away_freeze_cb, NULL);
     APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_ANIM away_pending ms=%d ticks=%d",
@@ -2480,8 +2641,26 @@ static double vec_cos_angle(int32_t ax, int32_t ay, int32_t az,
   return dot / sqrt(da * db);
 }
 
-static void register_bezel_tap(uint64_t ts_ms, const char *src) {
+static void register_bezel_tap(uint64_t ts_ms, uint64_t onset_ms, const char *src) {
   if (toggle_in_cooldown(ts_ms)) return;
+
+  // Defense 3 (v0.1.18): only allow OPENING the detail page if watch is in
+  // viewing pose now OR was in viewing pose within 1500 ms before tap onset.
+  if (window_stack_get_top_window() != s_detail_win) {
+    bool pose_ok = is_viewing_pose();
+    bool grace_ok = (s_last_view_ms > 0 && onset_ms >= s_last_view_ms &&
+                     (onset_ms - s_last_view_ms) <= TAP_VIEW_GRACE_MS);
+    if (!pose_ok && !grace_ok) {
+      long age_ms = (s_last_view_ms > 0 && onset_ms >= s_last_view_ms)
+                      ? (long)(onset_ms - s_last_view_ms)
+                      : -1L;
+      APP_LOG(APP_LOG_LEVEL_INFO,
+              "SOLUNAR_GESTURE tap_reject_pose src=%s view=%d bview=%d age_ms=%ld",
+              src, s_gaze_viewing ? 1 : 0, s_b_viewing ? 1 : 0, age_ms);
+      return;
+    }
+  }
+
   s_last_toggle_ms = ts_ms;
   toggle_detail_page(src);
 }
@@ -2526,6 +2705,7 @@ static int step_smart_raise_light(int16_t x, int16_t y, int16_t z,
         s_pa_settle = 0;
         if (smart_light_can_fire(sample64)) {
           s_last_light_ms = sample64;
+          diag_record_light(0);
           light_enable_interaction();
           lit_path = 1;
           APP_LOG(APP_LOG_LEVEL_INFO,
@@ -2592,6 +2772,12 @@ static int step_smart_raise_light(int16_t x, int16_t y, int16_t z,
             // hand held in the air: genuine raise-to-view
             if (smart_light_can_fire(sample64)) {
               s_last_light_ms = sample64;
+              s_b_viewing = true;
+              s_b_vx = nx; s_b_vy = ny; s_b_vz = nz;
+              s_b_away_cnt = 0;
+              s_last_view_ms = sample64;
+              sync_detail_auto_exit("path_b_view");
+              diag_record_light(1);
               light_enable_interaction();
               lit_path = 2;
               APP_LOG(APP_LOG_LEVEL_INFO,
@@ -2635,6 +2821,7 @@ static void arm_bezel_candidate(uint64_t ts_ms, bool from_hw_tap) {
   memset(&s_bezel_cand, 0, sizeof(s_bezel_cand));
   s_bezel_cand.active = true;
   s_bezel_cand.from_hw_tap = from_hw_tap;
+  s_bezel_cand.onset_ms = ts_ms;
   s_bezel_cand.guard_pre300_x = g300x;
   s_bezel_cand.guard_pre300_y = g300y;
   s_bezel_cand.guard_pre300_z = g300z;
@@ -2761,6 +2948,7 @@ static bool step_bezel_candidate(int16_t x, int16_t y, int16_t z, int jerk, uint
   if (go3 < g_post_min) g_post_min = go3;
 
   bool from_hw = s_bezel_cand.from_hw_tap;
+  uint64_t onset_ms = s_bezel_cand.onset_ms;
   s_bezel_cand.active = false;
 
   if (g_post_min < BEZEL_GUARD_MIN_COS) {
@@ -2770,7 +2958,7 @@ static bool step_bezel_candidate(int16_t x, int16_t y, int16_t z, int jerk, uint
     return false;
   }
 
-  register_bezel_tap(sample_ms, from_hw ? "bezel_hw" : "bezel_wave");
+  register_bezel_tap(sample_ms, onset_ms, from_hw ? "bezel_hw" : "bezel_wave");
   return true;
 }
 
@@ -2786,6 +2974,7 @@ static void accel_data_handler(AccelData *data, uint32_t num_samples) {
       s_accel_has_prev2 = false;
       s_gaze_view_cnt = 0;
       s_gaze_away_cnt = 0;
+      s_b_away_cnt = 0;
       bezel_reset_state();
       smart_raise_reset();
       continue;
@@ -2799,6 +2988,7 @@ static void accel_data_handler(AccelData *data, uint32_t num_samples) {
     uint64_t sample_ms = (data[i].timestamp > 0)
                            ? data[i].timestamp
                            : ((batch_end_ms > offset_ms) ? (batch_end_ms - offset_ms) : batch_end_ms);
+    s_last_sample_ms = sample_ms;
 
     // Track viewing pose with hysteresis & 60 ms debounce for gaze-driven animation
     if (z <= WRIST_VIEW_Z_MAX) {
@@ -2816,6 +3006,22 @@ static void accel_data_handler(AccelData *data, uint32_t num_samples) {
     } else {
       s_gaze_view_cnt = 0;
       s_gaze_away_cnt = 0;
+    }
+
+    // Track exit from Path B lying-down viewing pose (60 ms debounce)
+    if (s_b_viewing) {
+      if (vec_cos_angle(s_b_vx, s_b_vy, s_b_vz, x, y, z) < wrb_raise_cos()) {
+        if (++s_b_away_cnt >= GAZE_POSE_DEBOUNCE) {
+          s_b_viewing = false;
+          s_b_away_cnt = 0;
+          sync_detail_auto_exit("path_b_away");
+        }
+      } else {
+        s_b_away_cnt = 0;
+      }
+    }
+    if (is_viewing_pose()) {
+      s_last_view_ms = sample_ms;
     }
 
     if (s_accel_has_prev) {
@@ -2874,7 +3080,7 @@ static void accel_data_handler(AccelData *data, uint32_t num_samples) {
 // waveform/angle verifier so wrist raises cannot false-trigger.
 static void tap_supplement_cb(AccelAxisType axis, int32_t dir) {
   (void)axis; (void)dir;
-  arm_bezel_candidate(now_epoch_ms(), true);
+  arm_bezel_candidate(s_last_sample_ms > 0 ? s_last_sample_ms : now_epoch_ms(), true);
 }
 
 static void apply_accel_subscription(void) {
@@ -2888,6 +3094,9 @@ static void apply_accel_subscription(void) {
     s_gaze_viewing = false;
     s_gaze_view_cnt = 0;
     s_gaze_away_cnt = 0;
+    s_b_viewing = false;
+    s_b_away_cnt = 0;
+    sync_detail_auto_exit("deep_sleep");
     freeze_animation("deep_sleep");
     return;
   }
@@ -2898,19 +3107,37 @@ static void apply_accel_subscription(void) {
     s_accel_has_prev2 = false;
     s_gaze_view_cnt = 0;
     s_gaze_away_cnt = 0;
+    s_b_away_cnt = 0;
     accel_service_set_sampling_rate(ACCEL_SAMPLING_50HZ);
     accel_data_service_subscribe(BEZEL_ACCEL_BATCH_SIZE, accel_data_handler);
     accel_tap_service_subscribe(tap_supplement_cb);
     s_accel_subscribed = true;
+    sync_detail_auto_exit("accel_resume");
   }
 }
 
 #if defined(PBL_HEALTH)
 static void update_sleep_pause(void) {
   HealthActivityMask act = health_service_peek_current_activities();
+  // diagnostics: sleep-session light counter (any Health sleep activity)
+  bool in_sleep = (act & (HealthActivitySleep | HealthActivityRestfulSleep)) != 0;
+  if (in_sleep && !s_diag_in_sleep) {
+    s_diag.sleep_cur = 0;
+    diag_save();
+  } else if (!in_sleep && s_diag_in_sleep) {
+    s_diag.sleep_last = s_diag.sleep_cur;
+    diag_save();
+  }
+  s_diag_in_sleep = in_sleep;
   bool deep = s_sleep_pause && ((act & HealthActivityRestfulSleep) != 0);
   if (deep != s_in_deep_sleep) {
     s_in_deep_sleep = deep;
+    if (deep) {
+      s_diag.pause_start = (uint32_t)time(NULL);
+    } else {
+      s_diag.pause_end = (uint32_t)time(NULL);
+    }
+    diag_save();
     APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_SLEEP pause=%d act=%u",
             s_in_deep_sleep ? 1 : 0, (unsigned)act);
     apply_accel_subscription();
@@ -2975,12 +3202,22 @@ static void inbox(DictionaryIterator *it, void *ctx) {
     s_smart_light = parse_tuple_int(t, 1) != 0;
     persist_write_int(PERSIST_SMART_LIGHT, s_smart_light ? 1 : 0);
     smart_raise_reset();
+    if (!s_smart_light) {
+      s_b_viewing = false;
+      s_b_away_cnt = 0;
+      sync_detail_auto_exit("cfg_smart_light");
+    }
     APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_CFG set smart_light=%d", s_smart_light ? 1 : 0);
   }
   if ((t = dict_find(it, MESSAGE_KEY_RaiseSensitivity))) {
     s_raise_sens = normalize_raise_sens(parse_tuple_int(t, 0));
     persist_write_int(PERSIST_RAISE_SENS, s_raise_sens);
     smart_raise_reset();
+    if (s_raise_sens == 0) {
+      s_b_viewing = false;
+      s_b_away_cnt = 0;
+      sync_detail_auto_exit("cfg_raise_sens");
+    }
     APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_CFG set raise_sens=%d", s_raise_sens);
   }
   if ((t = dict_find(it, MESSAGE_KEY_SleepPause))) {
@@ -2990,6 +3227,13 @@ static void inbox(DictionaryIterator *it, void *ctx) {
     update_sleep_pause();
 #endif
     APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_CFG set sleep_pause=%d", s_sleep_pause ? 1 : 0);
+  }
+  if ((t = dict_find(it, MESSAGE_KEY_DiagClear)) && parse_tuple_int(t, 0) != 0) {
+    diag_clear();
+    send_diag();
+  }
+  if (dict_find(it, MESSAGE_KEY_DiagRequest)) {
+    send_diag();
   }
   if ((t = dict_find(it, MESSAGE_KEY_Lang))) {
     if (t->type == TUPLE_CSTRING && t->length > 0) {
@@ -3060,7 +3304,9 @@ static void main_win_load(Window *win) {
 
 static void main_win_appear(Window *win) {
   (void)win;
-  if (s_anim_mode == ANIM_MODE_LOOKING) {
+  bool from_auto_exit = s_auto_exiting_detail;
+  s_auto_exiting_detail = false;
+  if (!from_auto_exit && s_anim_mode == ANIM_MODE_LOOKING) {
     trigger_interact_window("appear");
   }
 }
@@ -3076,6 +3322,16 @@ static void detail_win_load(Window *win) {
   s_detail_layer = layer_create(b);
   layer_set_update_proc(s_detail_layer, detail_update);
   layer_add_child(root, s_detail_layer);
+}
+
+static void detail_win_appear(Window *win) {
+  (void)win;
+  sync_detail_auto_exit("detail_appear");
+}
+
+static void detail_win_disappear(Window *win) {
+  (void)win;
+  cancel_detail_exit_timer();
 }
 
 static void init(void) {
@@ -3108,6 +3364,7 @@ static void init(void) {
   if (persist_exists(PERSIST_SLEEP_PAUSE)) {
     s_sleep_pause = persist_read_int(PERSIST_SLEEP_PAUSE) != 0;
   }
+  diag_load();
   if (persist_exists(PERSIST_LANG)) {
     s_lang = normalize_lang_id(persist_read_int(PERSIST_LANG));
   }
@@ -3125,6 +3382,8 @@ static void init(void) {
   s_detail_win = window_create();
   window_set_window_handlers(s_detail_win, (WindowHandlers){
     .load = detail_win_load,
+    .appear = detail_win_appear,
+    .disappear = detail_win_disappear,
     .unload = NULL,
   });
 
@@ -3132,7 +3391,7 @@ static void init(void) {
 
   app_message_register_inbox_received(inbox);
   app_message_register_inbox_dropped(in_drop);
-  app_message_open(512, 128);
+  app_message_open(512, 256);
 
   tick_timer_service_subscribe(MINUTE_UNIT, minute_tick_cb);
 
@@ -3153,6 +3412,7 @@ static void init(void) {
 
 static void deinit(void) {
   stop_anim_timers();
+  cancel_detail_exit_timer();
   app_focus_service_unsubscribe();
   if (s_accel_subscribed) {
     accel_tap_service_unsubscribe();
