@@ -129,8 +129,9 @@ enum {
 //   exit/re-arm >= 38/45/52 deg -> enter <= 24/30/36 deg -> settle 120/120/80 ms (anchor dev <= 200 mg).
 // Path B (secondary, lying down; disabled in Conservative tier):
 //   relative rotation vs a still-window-refreshed baseline (8 samples, L1 drift <= 40 mg,
-//   outside viewing pose only) that freezes on rotation start: >= 24/22 deg within 2 s,
-//   0.36 s settle (18 samples) + hand-tremor RMS >= 25 mg (palm flat on bed adopts baseline).
+//   outside viewing pose only) that freezes on rotation start, then 3-stage confirmation (v0.1.21):
+//   (1) >= 24/22 deg within 2 s, (2) wait for motion end (L1 delta <= 100 mg x2, max 300 ms),
+//   (3) 0.40 s confirmation window (20 samples): RMS >= 25 mg AND no 160 ms dead-still slice (< 10 mg).
 // Deep-sleep pause: while Pebble Health reports HealthActivityRestfulSleep, accel sampling
 //   is fully unsubscribed; restored cleanly on wake.
 // Calls light_enable_interaction() only; NEVER calls light_enable(false).
@@ -145,8 +146,13 @@ enum {
 #define WRB_REFILL_DRIFT_MG     40
 #define WRB_RAISE_WINDOW_MS   2000
 #define WRB_SETTLE_JERK_MG     200
-#define WRB_TREMOR_SAMPLES      18   // ~0.36s at 50Hz (v0.1.20: 0.44s -> ~0.35s)
-#define WRB_TREMOR_RMS_MG       25
+#define WRB_MOTION_END_JERK_MG 100   // Stage 2: L1 delta below which gross motion/bounce ended
+#define WRB_MOTION_END_QUIET     2   // Stage 2: 2 consecutive quiet samples (40 ms) confirm stop
+#define WRB_MOTION_END_MAX_N    15   // Stage 2: max 300 ms wait (15 * 20 ms) before timeout
+#define WRB_CONFIRM_SAMPLES     20   // Stage 3: 0.40 s confirmation window (20 * 20 ms)
+#define WRB_TREMOR_RMS_MG       25   // Stage 3: whole-window hand-tremor RMS >= 25 mg (unchanged)
+#define WRB_DEAD_SLICE_SAMPLES   8   // Stage 3: ~150 ms dead-still sub-slice (8 * 20 ms = 160 ms)
+#define WRB_DEAD_RMS_MG         10   // Stage 3: dead-still slice RMS < 10 mg -> veto!
 
 static SolData s_data;
 static bool s_weather_live = false;                 // live weather received in this session
@@ -378,20 +384,26 @@ static BezelCandidate s_bezel_cand;
 static bool s_pa_armed = false;
 static int s_pa_settle = 0;
 static int16_t s_pa_rx = 0, s_pa_ry = 0, s_pa_rz = 0;
-// Path B: relative rotation vs a still-window-refreshed resting baseline
+// Path B: relative rotation vs a still-window-refreshed resting baseline + 3-stage confirmation (v0.1.21)
+enum {
+  RB_STAGE_IDLE     = 0,
+  RB_STAGE_ROTATE   = 1,  // Stage 1: waiting for >= 24/22 deg within 2 s
+  RB_STAGE_WAIT_END = 2,  // Stage 2: waiting for motion/bounce end (<= 100 mg x2, max 300 ms)
+  RB_STAGE_CONFIRM  = 3   // Stage 3: 0.40 s tremor window w/ 160 ms dead-still veto (< 10 mg)
+};
 static bool s_rb_valid = false;
 static int32_t s_rb_bx = 0, s_rb_by = 0, s_rb_bz = 0;
 static int s_rb_still = 0;
 static int16_t s_rb_wx = 0, s_rb_wy = 0, s_rb_wz = 0;   // still-window anchor
-static bool s_rb_active = false;
+static int s_rb_stage = RB_STAGE_IDLE;
 static uint64_t s_rb_start_ms = 0;
-static int s_rb_settle = 0;
+static int s_rb_wait_n = 0;
+static int s_rb_wait_quiet = 0;
+static uint64_t s_rb_motion_end_ms = 0;
+static int32_t s_rb_conf_d2[WRB_CONFIRM_SAMPLES];
+static int s_rb_conf_n = 0;
+static int64_t s_rb_conf_sumsq = 0;
 static uint64_t s_last_light_ms = 0;
-// hand-tremor ring: L1 second difference per sample, 0.44s window
-static int32_t s_d2_ring[WRB_TREMOR_SAMPLES];
-static int s_d2_idx = 0;
-static int s_d2_count = 0;
-static int64_t s_d2_sumsq = 0;
 
 /* ---------------------------------------------------------- layout consts */
 
@@ -2583,6 +2595,15 @@ static void bezel_reset_state(void) {
   memset(&s_bezel_cand, 0, sizeof(s_bezel_cand));
 }
 
+static void rb_reset_confirm(void) {
+  s_rb_stage = RB_STAGE_IDLE;
+  s_rb_wait_n = 0;
+  s_rb_wait_quiet = 0;
+  s_rb_motion_end_ms = 0;
+  s_rb_conf_n = 0;
+  s_rb_conf_sumsq = 0;
+}
+
 static void smart_raise_reset(void) {
   s_pa_armed = false;
   s_pa_settle = 0;
@@ -2591,13 +2612,9 @@ static void smart_raise_reset(void) {
   s_rb_bx = 0; s_rb_by = 0; s_rb_bz = 0;
   s_rb_still = 0;
   s_rb_wx = 0; s_rb_wy = 0; s_rb_wz = 0;
-  s_rb_active = false;
   s_rb_start_ms = 0;
-  s_rb_settle = 0;
-  memset(s_d2_ring, 0, sizeof(s_d2_ring));
-  s_d2_idx = 0;
-  s_d2_count = 0;
-  s_d2_sumsq = 0;
+  rb_reset_confirm();
+  memset(s_rb_conf_d2, 0, sizeof(s_rb_conf_d2));
 }
 
 static bool smart_light_can_fire(uint64_t ts_ms) {
@@ -2696,9 +2713,8 @@ static bool try_fire_smart_light(int path, uint64_t sample64, int16_t z, int met
   s_last_light_ms = sample64;
   s_pa_armed = false;
   s_pa_settle = 0;
-  s_rb_active = false;
+  rb_reset_confirm();
   s_rb_still = 0;
-  s_rb_settle = 0;
   s_rb_valid = false;
 
   diag_record_light(path);
@@ -2723,16 +2739,12 @@ static int step_smart_raise_light(int16_t x, int16_t y, int16_t z,
 
   int lit_path = 0;
 
-  // hand-tremor ring update (L1 second difference per sample)
+  // L1 second difference for Path B Stage 3 hand-tremor & dead-still veto
+  int d2 = 0;
   if (s_accel_has_prev2) {
-    int d2 = abs((int)x - 2 * (int)s_prev_x + (int)s_prev2_x) +
-             abs((int)y - 2 * (int)s_prev_y + (int)s_prev2_y) +
-             abs((int)z - 2 * (int)s_prev_z + (int)s_prev2_z);
-    int32_t old = s_d2_ring[s_d2_idx];
-    s_d2_sumsq += (int64_t)d2 * d2 - (int64_t)old * old;
-    s_d2_ring[s_d2_idx] = d2;
-    s_d2_idx = (s_d2_idx + 1) % WRB_TREMOR_SAMPLES;
-    if (s_d2_count < WRB_TREMOR_SAMPLES) s_d2_count++;
+    d2 = abs((int)x - 2 * (int)s_prev_x + (int)s_prev2_x) +
+         abs((int)y - 2 * (int)s_prev_y + (int)s_prev2_y) +
+         abs((int)z - 2 * (int)s_prev_z + (int)s_prev2_z);
   }
 
   // ---- Path A: full-vector viewing cone (区外重武装 -> 进入锥区 -> 停稳 -> 点亮) ----
@@ -2763,11 +2775,11 @@ static int step_smart_raise_light(int16_t x, int16_t y, int16_t z,
     s_pa_settle = 0;                           // hysteresis band: wait for clean enter or exit
   }
 
-  // ---- Path B: relative rotation vs still-window-refreshed baseline ----
+  // ---- Path B: relative rotation vs still-window-refreshed baseline + 3-stage confirmation ----
   // Disabled entirely in Conservative mode (Path A only; lying down stays dark).
   if (s_raise_sens == 0) {
     // conservative: Path B off
-  } else if (!s_rb_active) {
+  } else if (s_rb_stage == RB_STAGE_IDLE) {
     if (wj <= WRB_STILL_JERK_MG) {
       if (z > WRA_VIEW_Z_MAX) {
         // outside viewing pose: still-window re-anchor (RTW-style).
@@ -2790,55 +2802,122 @@ static int step_smart_raise_light(int16_t x, int16_t y, int16_t z,
     } else {
       s_rb_still = 0;
       if (s_rb_valid) {
-        // rotation starts: FREEZE the baseline right here
-        s_rb_active = true;
+        // Stage 1: rotation starts -> FREEZE the baseline right here
+        s_rb_stage = RB_STAGE_ROTATE;
         s_rb_start_ms = sample64;
-        s_rb_settle = 0;
       }
     }
-  } else {
+  } else if (s_rb_stage == RB_STAGE_ROTATE) {
     if (sample64 > s_rb_start_ms + WRB_RAISE_WINDOW_MS) {
-      // window expired: baseline stays; re-anchors on next still window
-      s_rb_active = false;
+      rb_reset_confirm();
       s_rb_still = 0;
-      s_rb_settle = 0;
     } else if (vec_cos_angle(s_rb_bx, s_rb_by, s_rb_bz, x, y, z) <= wrb_raise_cos()) {
-      if (wj <= WRB_SETTLE_JERK_MG) {
-        if (++s_rb_settle >= WRB_TREMOR_SAMPLES &&
-            s_d2_count >= WRB_TREMOR_SAMPLES) {
-          // ~0.36s settled at the new pose: hand-tremor check (RTW-style)
-          int64_t thresh = (int64_t)WRB_TREMOR_SAMPLES *
-                           WRB_TREMOR_RMS_MG * WRB_TREMOR_RMS_MG;
-          bool held = s_d2_sumsq >= thresh;
-          int32_t nx = x, ny = y, nz = z;
-          s_rb_active = false;
-          s_rb_still = 0;
-          s_rb_settle = 0;
-          if (held) {
-            // hand held in the air: genuine raise-to-view
-            if (try_fire_smart_light(1, sample64, z, (int)s_d2_sumsq)) {
-              s_b_viewing = true;
-              s_b_vx = nx; s_b_vy = ny; s_b_vz = nz;
-              s_b_away_cnt = 0;
-              s_last_view_ms = sample64;
-              sync_detail_auto_exit("path_b_view");
-              lit_path = 2;
-            }
-          } else {
-            // palm resting face-up on the bed: too still to be held.
-            // Adopt it as the new resting baseline; do NOT light.
-            s_rb_bx = nx; s_rb_by = ny; s_rb_bz = nz;
-            s_rb_valid = true;
-            APP_LOG(APP_LOG_LEVEL_INFO,
-                    "SOLUNAR_LIGHT path_b_still_adopt sens=%d sumsq=%d",
-                    s_raise_sens, (int)s_d2_sumsq);
-          }
-        }
+      // Stage 1 passed (rotation reached) -> Stage 2: wait for motion/bounce end (max 300 ms)
+      s_rb_stage = RB_STAGE_WAIT_END;
+      s_rb_wait_n = 0;
+      s_rb_wait_quiet = 0;
+    }
+  } else if (s_rb_stage == RB_STAGE_WAIT_END) {
+    if (vec_cos_angle(s_rb_bx, s_rb_by, s_rb_bz, x, y, z) > wrb_raise_cos()) {
+      // Dropped back inside angle threshold: resume Stage 1 if within 2 s window
+      if (sample64 > s_rb_start_ms + WRB_RAISE_WINDOW_MS) {
+        rb_reset_confirm();
+        s_rb_still = 0;
       } else {
-        s_rb_settle = 0;
+        s_rb_stage = RB_STAGE_ROTATE;
       }
     } else {
-      s_rb_settle = 0;
+      s_rb_wait_n++;
+      if (wj <= WRB_MOTION_END_JERK_MG) {
+        s_rb_wait_quiet++;
+      } else {
+        s_rb_wait_quiet = 0;
+      }
+      if (s_rb_wait_quiet >= WRB_MOTION_END_QUIET || s_rb_wait_n >= WRB_MOTION_END_MAX_N) {
+        // Stage 2 done -> Stage 3: start fresh 0.40 s tremor confirmation window
+        s_rb_stage = RB_STAGE_CONFIRM;
+        s_rb_motion_end_ms = sample64;
+        s_rb_conf_n = 0;
+        s_rb_conf_sumsq = 0;
+      }
+    }
+  } else if (s_rb_stage == RB_STAGE_CONFIRM) {
+    if (vec_cos_angle(s_rb_bx, s_rb_by, s_rb_bz, x, y, z) > wrb_raise_cos()) {
+      rb_reset_confirm();
+      s_rb_still = 0;
+    } else if (wj > WRB_SETTLE_JERK_MG) {
+      // Big bounce or renewed motion mid-window: wait for motion end again if still in 2 s window
+      if (sample64 > s_rb_start_ms + WRB_RAISE_WINDOW_MS) {
+        rb_reset_confirm();
+        s_rb_still = 0;
+      } else {
+        s_rb_stage = RB_STAGE_WAIT_END;
+        s_rb_wait_n = 0;
+        s_rb_wait_quiet = 0;
+        s_rb_conf_n = 0;
+        s_rb_conf_sumsq = 0;
+      }
+    } else if (s_accel_has_prev2) {
+      s_rb_conf_d2[s_rb_conf_n] = d2;
+      s_rb_conf_sumsq += (int64_t)d2 * d2;
+      s_rb_conf_n++;
+
+      // Dead-still sub-slice veto: any 160 ms (8-sample) slice with RMS < 10 mg -> veto!
+      bool dead_veto = false;
+      int64_t slice_sumsq = 0;
+      if (s_rb_conf_n >= WRB_DEAD_SLICE_SAMPLES) {
+        for (int k = s_rb_conf_n - WRB_DEAD_SLICE_SAMPLES; k < s_rb_conf_n; k++) {
+          int32_t v = s_rb_conf_d2[k];
+          slice_sumsq += (int64_t)v * v;
+        }
+        int64_t dead_thresh = (int64_t)WRB_DEAD_SLICE_SAMPLES *
+                              WRB_DEAD_RMS_MG * WRB_DEAD_RMS_MG;
+        if (slice_sumsq < dead_thresh) {
+          dead_veto = true;
+        }
+      }
+
+      if (dead_veto) {
+        // Hand settled dead-still on bed: veto trigger and seed existing still-window refresh
+        int n_seen = s_rb_conf_n;
+        rb_reset_confirm();
+        s_rb_valid = false;
+        s_rb_wx = x; s_rb_wy = y; s_rb_wz = z;
+        s_rb_still = 1;
+        APP_LOG(APP_LOG_LEVEL_INFO,
+                "SOLUNAR_LIGHT path_b_dead_veto sens=%d n=%d slice_sumsq=%d",
+                s_raise_sens, n_seen, (int)slice_sumsq);
+      } else if (s_rb_conf_n >= WRB_CONFIRM_SAMPLES) {
+        // Full 0.40 s window passed without dead-still slice: check whole-window RMS >= 25 mg
+        int64_t thresh = (int64_t)WRB_CONFIRM_SAMPLES *
+                         WRB_TREMOR_RMS_MG * WRB_TREMOR_RMS_MG;
+        bool held = s_rb_conf_sumsq >= thresh;
+        int64_t sumsq_val = s_rb_conf_sumsq;
+        uint64_t delay_ms = (sample64 >= s_rb_motion_end_ms) ? (sample64 - s_rb_motion_end_ms) : 0;
+        int32_t nx = x, ny = y, nz = z;
+        rb_reset_confirm();
+        s_rb_still = 0;
+        if (held) {
+          if (try_fire_smart_light(1, sample64, z, (int)sumsq_val)) {
+            s_b_viewing = true;
+            s_b_vx = nx; s_b_vy = ny; s_b_vz = nz;
+            s_b_away_cnt = 0;
+            s_last_view_ms = sample64;
+            sync_detail_auto_exit("path_b_view");
+            lit_path = 2;
+            APP_LOG(APP_LOG_LEVEL_INFO,
+                    "SOLUNAR_LIGHT path_b_confirm_delay ms=%lu", (unsigned long)delay_ms);
+          }
+        } else {
+          // Mild tremor below 25 mg RMS: hand off to existing still-window baseline refresh
+          s_rb_valid = false;
+          s_rb_wx = (int16_t)nx; s_rb_wy = (int16_t)ny; s_rb_wz = (int16_t)nz;
+          s_rb_still = 1;
+          APP_LOG(APP_LOG_LEVEL_INFO,
+                  "SOLUNAR_LIGHT path_b_still_adopt sens=%d sumsq=%d",
+                  s_raise_sens, (int)sumsq_val);
+        }
+      }
     }
   }
 
