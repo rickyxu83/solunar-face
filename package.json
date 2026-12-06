@@ -6,7 +6,7 @@
   "keywords": ["pebble-app"],
   "name": "solunar-face",
   "private": true,
-  "version": "0.1.14",
+  "version": "0.1.15",
   "pebble": {
     "capabilities": ["configurable"],
     "displayName": "Solunar Cove",
@@ -43,7 +43,9 @@
       "DataRefresh",
       "SmartRaiseLight",
       "WeatherSource",
-      "AnimMode"
+      "AnimMode",
+      "RaiseSensitivity",
+      "SleepPause"
     ],
     "sdkVersion": "3",
     "targetPlatforms": ["emery", "gabbro"],
@@ -56,6 +58,11 @@
       {
         "name": "Internet",
         "reason": "To fetch barometric pressure and fallback weather from Open-Meteo.",
+        "required": false
+      },
+      {
+        "name": "Health",
+        "reason": "To pause Smart Raise Light automatically while Pebble Health reports deep sleep.",
         "required": false
       }
     ],

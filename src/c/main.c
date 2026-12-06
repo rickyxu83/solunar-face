@@ -76,6 +76,8 @@ static bool wx_is_choppy(int w) {
 #define PERSIST_DATA_REFRESH    6
 #define PERSIST_SMART_LIGHT     7
 #define PERSIST_ANIM_MODE       8   // v0.1.13: 0 off, 1 while looking (default)
+#define PERSIST_RAISE_SENS      9   // v0.1.15: 0 conservative (default), 1 normal, 2 aggressive
+#define PERSIST_SLEEP_PAUSE     10  // v0.1.15: 0 off, 1 pause in deep sleep (default)
 
 enum {
   ANIM_MODE_OFF     = 0,
@@ -110,36 +112,60 @@ enum {
 #define BEZEL_TAIL_MAX_JERK      160   // mg max L1 jerk at +80..+100 ms (must decay quickly)
 #define BEZEL_MIN_COS_ANGLE      0.951 // cos(18 deg): max gravity rotation across ~220 ms event window
 
-// Smart Raise Light (v0.1.8, off by default): relative-rotation wrist-raise
-// detector on the existing 50 Hz accelerometer stream (20 ms/sample).
-// Works standing, sitting, or lying down (no absolute viewing-pose Z gate):
-//   1. Wrist still (20 ms L1 jerk < 150 mg, drift < 150 mg) for >= 300 ms
-//      (15 samples) -> record baseline gravity vector.
-//   2. Within 1.5 s, gravity vector rotates >= 35 deg from baseline
-//      (cos <= 0.819) smoothly (violent impact spikes & confirmed taps abort).
-//   3. New orientation settles (20 ms L1 jerk < 200 mg) for >= 150 ms
-//      (8 samples = 160 ms) while rotated >= 35 deg -> light_enable_interaction().
-//   4. 3 s cooldown between light triggers; NEVER calls light_enable(false).
-#define WR_STILL_JERK_MG         150   // calm tracking threshold (20 ms L1)
-#define WR_IDLE_DRIFT_MG         150   // max L1 drift across 300 ms calm baseline
-#define WR_BASE_STILL_SAMPLES    15    // 15 * 20 ms = 300 ms calm -> baseline locked
-#define WR_START_COS             0.985 // cos(10 deg): smooth rotation onset vs baseline
-#define WR_NEAR_BASE_COS         0.951 // cos(18 deg): returned near baseline
-#define WR_RAISE_COS             0.819 // cos(35 deg): min relative rotation vs baseline
-#define WR_RAISE_MAX_SAMPLES     75    // 75 * 20 ms = 1.5 s window to rotate >= 35 deg
-#define WR_IMPACT_JERK_MG        650   // hard impact / violent shake aborts raise
-#define WR_SETTLE_JERK_MG        200   // new-pose settle threshold (20 ms L1 < 200 mg)
-#define WR_SETTLE_DEV_MG         250   // max L1 drift from settle anchor while settling
-#define WR_SETTLE_SAMPLES        8     // 8 * 20 ms = 160 ms (>= 150 ms) stable
-#define WR_LIGHT_COOLDOWN_MS     3000  // 3 s cooldown between light triggers
+// Smart Raise Light (v0.1.15, ported verbatim from Suunto Core Like v0.9.28):
+// dual-path detection on the 50 Hz accelerometer stream (shared cooldown).
+// Path A (primary, standing/sitting): absolute pose machine
+//   away (z >= -350 mg) -> view (z <= -580 mg) -> settle 120/120/80 ms (anchor dev <= 200 mg).
+// Path B (secondary, lying down; disabled in Conservative tier):
+//   relative rotation vs a still-window-refreshed baseline (8 samples, L1 drift <= 40 mg,
+//   outside viewing pose only) that freezes on rotation start: >= 30/22 deg within 2 s,
+//   0.44 s settle (22 samples) + hand-tremor RMS >= 25 mg (palm flat on bed adopts baseline).
+// Deep-sleep pause: while Pebble Health reports HealthActivityRestfulSleep, accel sampling
+//   is fully unsubscribed; restored cleanly on wake.
+// Calls light_enable_interaction() only; NEVER calls light_enable(false).
+#define WRA_AWAY_Z_MIN        -350
+#define WRA_VIEW_Z_MAX        -580
+#define WRA_SETTLE_DEV         200
+#define WRB_STILL_JERK_MG      150
+#define WRB_REFILL_SAMPLES       8
+#define WRB_REFILL_DRIFT_MG     40
+#define WRB_RAISE_WINDOW_MS   2000
+#define WRB_SETTLE_JERK_MG     200
+#define WRB_TREMOR_SAMPLES      22   // ~0.44s at 50Hz
+#define WRB_TREMOR_RMS_MG       25
 
 static SolData s_data;
 static bool s_weather_live = false;                 // live weather received in this session
 static bool s_invert = false;
 static bool s_show_press = true;
-static bool s_smart_light = false;                  // Smart Raise Light (default off)
+static bool s_smart_light = true;                   // Smart Raise Light (default ON for new users)
+static int s_raise_sens = 0;                        // 0 Conservative (default), 1 Normal, 2 Aggressive
+static bool s_sleep_pause = true;                   // Deep-sleep pause (default ON)
+static bool s_in_deep_sleep = false;
+static bool s_accel_subscribed = false;
+static bool s_health_subscribed = false;
 static int s_anim_mode = ANIM_MODE_LOOKING;         // 0 off, 1 while looking (default)
 static int s_data_refresh = 30;                     // 15, 30 (default), 60 minutes
+
+static int normalize_raise_sens(int v) {
+  if (v < 0 || v > 2) return 0;
+  return v;
+}
+
+static int wra_settle_samples(void) {
+  static const int v[3] = { 6, 6, 4 };              // 120 / 120 / 80 ms
+  return v[s_raise_sens];
+}
+
+static double wrb_raise_cos(void) {
+  static const double v[3] = { 0.866, 0.866, 0.927 }; // (B off) / 30 / 22 deg
+  return v[s_raise_sens];
+}
+
+static uint32_t wr_cooldown_ms(void) {
+  static const uint32_t v[3] = { 3000, 3000, 1500 };  // 3s / 3s / 1.5s
+  return v[s_raise_sens];
+}
 
 static Window *s_win;
 static Window *s_detail_win;
@@ -190,24 +216,25 @@ static int s_bh_head = 0;
 static int s_bh_count = 0;
 static BezelCandidate s_bezel_cand;
 
-// Relative-rotation Smart Raise Light state
-typedef enum {
-  WR_STATE_IDLE = 0,
-  WR_STATE_READY,
-  WR_STATE_MOVING,
-  WR_STATE_SETTLING
-} SmartRaiseState;
-
-static SmartRaiseState s_wr_state = WR_STATE_IDLE;
-static int32_t s_wr_bx = 0, s_wr_by = 0, s_wr_bz = 0;
-static int32_t s_wr_sum_x = 0, s_wr_sum_y = 0, s_wr_sum_z = 0;
-static int16_t s_wr_idle_ax = 0, s_wr_idle_ay = 0, s_wr_idle_az = 0;
-static int s_wr_still_samples = 0;
-static int s_wr_move_samples = 0;
-static int s_wr_quiet_near_base = 0;
-static int16_t s_wr_settle_ax = 0, s_wr_settle_ay = 0, s_wr_settle_az = 0;
-static int s_wr_settle_samples = 0;
+// Dual-path Smart Raise Light state (ported verbatim from Suunto Core Like v0.9.28)
+// Path A: absolute pose machine
+static bool s_pa_armed = false;
+static int s_pa_settle = 0;
+static int16_t s_pa_rx = 0, s_pa_ry = 0, s_pa_rz = 0;
+// Path B: relative rotation vs a still-window-refreshed resting baseline
+static bool s_rb_valid = false;
+static int32_t s_rb_bx = 0, s_rb_by = 0, s_rb_bz = 0;
+static int s_rb_still = 0;
+static int16_t s_rb_wx = 0, s_rb_wy = 0, s_rb_wz = 0;   // still-window anchor
+static bool s_rb_active = false;
+static uint64_t s_rb_start_ms = 0;
+static int s_rb_settle = 0;
 static uint64_t s_last_light_ms = 0;
+// hand-tremor ring: L1 second difference per sample, 0.44s window
+static int32_t s_d2_ring[WRB_TREMOR_SAMPLES];
+static int s_d2_idx = 0;
+static int s_d2_count = 0;
+static int64_t s_d2_sumsq = 0;
 
 /* ---------------------------------------------------------- layout consts */
 
@@ -2215,31 +2242,32 @@ static void bezel_reset_state(void) {
 }
 
 static void smart_raise_reset(void) {
-  s_wr_state = WR_STATE_IDLE;
-  s_wr_still_samples = 0;
-  s_wr_sum_x = 0;
-  s_wr_sum_y = 0;
-  s_wr_sum_z = 0;
-  s_wr_move_samples = 0;
-  s_wr_quiet_near_base = 0;
-  s_wr_settle_samples = 0;
+  s_pa_armed = false;
+  s_pa_settle = 0;
+  s_pa_rx = 0; s_pa_ry = 0; s_pa_rz = 0;
+  s_rb_valid = false;
+  s_rb_bx = 0; s_rb_by = 0; s_rb_bz = 0;
+  s_rb_still = 0;
+  s_rb_wx = 0; s_rb_wy = 0; s_rb_wz = 0;
+  s_rb_active = false;
+  s_rb_start_ms = 0;
+  s_rb_settle = 0;
+  memset(s_d2_ring, 0, sizeof(s_d2_ring));
+  s_d2_idx = 0;
+  s_d2_count = 0;
+  s_d2_sumsq = 0;
 }
 
-static bool smart_light_in_cooldown(uint64_t ts_ms) {
-  if (s_last_light_ms == 0) return false;
+static bool smart_light_can_fire(uint64_t ts_ms) {
+  if (s_last_light_ms == 0) return true;
   if (ts_ms <= s_last_light_ms) {
-    // Allow small batch jitter within cooldown; if clock jumped far back (>10s), reset
     if ((s_last_light_ms - ts_ms) > 10000ULL) {
       s_last_light_ms = 0;
-      return false;
+      return true;
     }
-    return true;
+    return false;
   }
-  return (ts_ms - s_last_light_ms) < WR_LIGHT_COOLDOWN_MS;
-}
-
-static int32_t round_div16(int32_t v) {
-  return (v >= 0) ? ((v + 8) / 16) : ((v - 8) / 16);
+  return (ts_ms - s_last_light_ms) > (uint64_t)wr_cooldown_ms();
 }
 
 static void bezel_hist_push(int16_t x, int16_t y, int16_t z) {
@@ -2288,180 +2316,144 @@ static double vec_cos_angle(int32_t ax, int32_t ay, int32_t az,
 }
 
 static void register_bezel_tap(uint64_t ts_ms, const char *src) {
-  // A confirmed tap is not a wrist raise; clear any in-progress raise state.
-  smart_raise_reset();
   if (toggle_in_cooldown(ts_ms)) return;
   s_last_toggle_ms = ts_ms;
   toggle_detail_page(src);
 }
 
-static bool step_smart_raise_light(int16_t x, int16_t y, int16_t z,
-                                   int jerk, uint64_t sample_ms) {
-  if (!s_smart_light) return false;
+// Dual-path Smart Raise Light step (verbatim Suunto Core Like v0.9.28 logic).
+// Returns 0 (no trigger), 1 (Path A lit), or 2 (Path B lit).
+static int step_smart_raise_light(int16_t x, int16_t y, int16_t z,
+                                  int wj, uint64_t sample64) {
+  if (!s_smart_light) return 0;
 
-  switch (s_wr_state) {
-    case WR_STATE_IDLE: {
-      if (jerk < WR_STILL_JERK_MG) {
-        if (s_wr_still_samples == 0) {
-          s_wr_idle_ax = x;
-          s_wr_idle_ay = y;
-          s_wr_idle_az = z;
-          s_wr_sum_x = x;
-          s_wr_sum_y = y;
-          s_wr_sum_z = z;
-          s_wr_still_samples = 1;
+  int lit_path = 0;
+
+  // hand-tremor ring update (L1 second difference per sample)
+  if (s_accel_has_prev2) {
+    int d2 = abs((int)x - 2 * (int)s_prev_x + (int)s_prev2_x) +
+             abs((int)y - 2 * (int)s_prev_y + (int)s_prev2_y) +
+             abs((int)z - 2 * (int)s_prev_z + (int)s_prev2_z);
+    int32_t old = s_d2_ring[s_d2_idx];
+    s_d2_sumsq += (int64_t)d2 * d2 - (int64_t)old * old;
+    s_d2_ring[s_d2_idx] = d2;
+    s_d2_idx = (s_d2_idx + 1) % WRB_TREMOR_SAMPLES;
+    if (s_d2_count < WRB_TREMOR_SAMPLES) s_d2_count++;
+  }
+
+  // ---- Path A: absolute pose machine (垂臂 -> 观看 -> 停稳) ----
+  if (z >= WRA_AWAY_Z_MIN) {
+    s_pa_armed = true;
+    s_pa_settle = 0;
+  } else if (s_pa_armed && z <= WRA_VIEW_Z_MAX) {
+    if (s_pa_settle == 0) {
+      s_pa_rx = x; s_pa_ry = y; s_pa_rz = z;
+      s_pa_settle = 1;
+    } else {
+      int adev = abs((int)x - (int)s_pa_rx) +
+                 abs((int)y - (int)s_pa_ry) +
+                 abs((int)z - (int)s_pa_rz);
+      if (adev > WRA_SETTLE_DEV) {
+        s_pa_rx = x; s_pa_ry = y; s_pa_rz = z;
+        s_pa_settle = 1;                       // still moving: re-anchor
+      } else if (++s_pa_settle >= wra_settle_samples()) {
+        s_pa_armed = false;
+        s_pa_settle = 0;
+        if (smart_light_can_fire(sample64)) {
+          s_last_light_ms = sample64;
+          light_enable_interaction();
+          lit_path = 1;
+          APP_LOG(APP_LOG_LEVEL_INFO,
+                  "SOLUNAR_LIGHT trigger path=A sens=%d z=%d", s_raise_sens, (int)z);
         } else {
-          int drift = abs((int)x - (int)s_wr_idle_ax) +
-                      abs((int)y - (int)s_wr_idle_ay) +
-                      abs((int)z - (int)s_wr_idle_az);
-          if (drift >= WR_IDLE_DRIFT_MG) {
-            s_wr_idle_ax = x;
-            s_wr_idle_ay = y;
-            s_wr_idle_az = z;
-            s_wr_sum_x = x;
-            s_wr_sum_y = y;
-            s_wr_sum_z = z;
-            s_wr_still_samples = 1;
-          } else {
-            s_wr_sum_x += x;
-            s_wr_sum_y += y;
-            s_wr_sum_z += z;
-            s_wr_still_samples++;
-            if (s_wr_still_samples >= WR_BASE_STILL_SAMPLES) {
-              s_wr_bx = s_wr_sum_x / s_wr_still_samples;
-              s_wr_by = s_wr_sum_y / s_wr_still_samples;
-              s_wr_bz = s_wr_sum_z / s_wr_still_samples;
-              s_wr_state = WR_STATE_READY;
-            }
-          }
+          APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_LIGHT cooldown_skip path=A sens=%d", s_raise_sens);
         }
-      } else {
-        s_wr_still_samples = 0;
-        s_wr_sum_x = 0;
-        s_wr_sum_y = 0;
-        s_wr_sum_z = 0;
       }
-      return false;
-    }
-
-    case WR_STATE_READY: {
-      if (jerk >= WR_IMPACT_JERK_MG) {
-        smart_raise_reset();
-        return false;
-      }
-      double c = vec_cos_angle(s_wr_bx, s_wr_by, s_wr_bz, x, y, z);
-      if (c < WR_START_COS || jerk >= WR_STILL_JERK_MG) {
-        // Freeze baseline and start 1.5 s rotation window.
-        s_wr_state = WR_STATE_MOVING;
-        s_wr_move_samples = 1;
-        s_wr_quiet_near_base = 0;
-        if (c <= WR_RAISE_COS) {
-          s_wr_state = WR_STATE_SETTLING;
-          if (jerk < WR_SETTLE_JERK_MG) {
-            s_wr_settle_ax = x;
-            s_wr_settle_ay = y;
-            s_wr_settle_az = z;
-            s_wr_settle_samples = 1;
-          } else {
-            s_wr_settle_samples = 0;
-          }
-        }
-      } else if (jerk < 60) {
-        // Gently track sensor drift while resting near baseline.
-        s_wr_bx = round_div16(s_wr_bx * 15 + (int32_t)x);
-        s_wr_by = round_div16(s_wr_by * 15 + (int32_t)y);
-        s_wr_bz = round_div16(s_wr_bz * 15 + (int32_t)z);
-      }
-      return false;
-    }
-
-    case WR_STATE_MOVING: {
-      if (jerk >= WR_IMPACT_JERK_MG) {
-        smart_raise_reset();
-        return false;
-      }
-      if (++s_wr_move_samples > WR_RAISE_MAX_SAMPLES) {
-        smart_raise_reset();
-        return false;
-      }
-      double c = vec_cos_angle(s_wr_bx, s_wr_by, s_wr_bz, x, y, z);
-      if (c <= WR_RAISE_COS) {
-        s_wr_state = WR_STATE_SETTLING;
-        if (jerk < WR_SETTLE_JERK_MG) {
-          s_wr_settle_ax = x;
-          s_wr_settle_ay = y;
-          s_wr_settle_az = z;
-          s_wr_settle_samples = 1;
-        } else {
-          s_wr_settle_samples = 0;
-        }
-      } else if (jerk < WR_STILL_JERK_MG && c > WR_NEAR_BASE_COS) {
-        if (++s_wr_quiet_near_base >= 4) {
-          s_wr_state = WR_STATE_READY;
-          s_wr_move_samples = 0;
-          s_wr_quiet_near_base = 0;
-        }
-      } else {
-        s_wr_quiet_near_base = 0;
-      }
-      return false;
-    }
-
-    case WR_STATE_SETTLING: {
-      if (jerk >= WR_IMPACT_JERK_MG) {
-        smart_raise_reset();
-        return false;
-      }
-      if (++s_wr_move_samples > (WR_RAISE_MAX_SAMPLES + WR_SETTLE_SAMPLES)) {
-        smart_raise_reset();
-        return false;
-      }
-      double c = vec_cos_angle(s_wr_bx, s_wr_by, s_wr_bz, x, y, z);
-      if (c > WR_RAISE_COS) {
-        // Rotated back below 35 deg (e.g. swinging arm reversing).
-        s_wr_state = WR_STATE_MOVING;
-        s_wr_settle_samples = 0;
-        s_wr_quiet_near_base = 0;
-        return false;
-      }
-      if (jerk < WR_SETTLE_JERK_MG) {
-        if (s_wr_settle_samples == 0) {
-          s_wr_settle_ax = x;
-          s_wr_settle_ay = y;
-          s_wr_settle_az = z;
-          s_wr_settle_samples = 1;
-        } else {
-          int sdev = abs((int)x - (int)s_wr_settle_ax) +
-                     abs((int)y - (int)s_wr_settle_ay) +
-                     abs((int)z - (int)s_wr_settle_az);
-          if (sdev >= WR_SETTLE_DEV_MG) {
-            // Still rotating smoothly toward final viewing angle: re-anchor.
-            s_wr_settle_ax = x;
-            s_wr_settle_ay = y;
-            s_wr_settle_az = z;
-            s_wr_settle_samples = 1;
-          } else if (++s_wr_settle_samples >= WR_SETTLE_SAMPLES) {
-            int dt_ms = s_wr_move_samples * 20;
-            smart_raise_reset();
-            if (!smart_light_in_cooldown(sample_ms)) {
-              s_last_light_ms = sample_ms;
-              light_enable_interaction();
-              APP_LOG(APP_LOG_LEVEL_INFO,
-                      "SOLUNAR_LIGHT smart_raise trigger cos1000=%d dt=%d",
-                      (int)(c * 1000.0), dt_ms);
-              return true;
-            }
-            APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_LIGHT smart_raise cooldown_skip");
-            return false;
-          }
-        }
-      } else {
-        s_wr_settle_samples = 0;
-      }
-      return false;
     }
   }
-  return false;
+
+  // ---- Path B: relative rotation vs still-window-refreshed baseline ----
+  // Disabled entirely in Conservative mode (Path A only; lying down stays dark).
+  if (s_raise_sens == 0) {
+    // conservative: Path B off
+  } else if (!s_rb_active) {
+    if (wj <= WRB_STILL_JERK_MG) {
+      if (z > WRA_VIEW_Z_MAX) {
+        // outside viewing pose: still-window re-anchor (RTW-style).
+        // A raise breaks the window and freezes the baseline below.
+        if (s_rb_still == 0) { s_rb_wx = x; s_rb_wy = y; s_rb_wz = z; }
+        int wdrift = abs((int)x - (int)s_rb_wx) +
+                     abs((int)y - (int)s_rb_wy) +
+                     abs((int)z - (int)s_rb_wz);
+        if (wdrift <= WRB_REFILL_DRIFT_MG) {
+          if (++s_rb_still >= WRB_REFILL_SAMPLES) {
+            s_rb_bx = x; s_rb_by = y; s_rb_bz = z;
+            s_rb_valid = true;
+          }
+        } else {
+          s_rb_still = 0;                      // drifted: restart window
+        }
+      } else {
+        s_rb_still = 0;                        // viewing pose: never re-anchor
+      }
+    } else {
+      s_rb_still = 0;
+      if (s_rb_valid) {
+        // rotation starts: FREEZE the baseline right here
+        s_rb_active = true;
+        s_rb_start_ms = sample64;
+        s_rb_settle = 0;
+      }
+    }
+  } else {
+    if (sample64 > s_rb_start_ms + WRB_RAISE_WINDOW_MS) {
+      // window expired: baseline stays; re-anchors on next still window
+      s_rb_active = false;
+      s_rb_still = 0;
+      s_rb_settle = 0;
+    } else if (vec_cos_angle(s_rb_bx, s_rb_by, s_rb_bz, x, y, z) <= wrb_raise_cos()) {
+      if (wj <= WRB_SETTLE_JERK_MG) {
+        if (++s_rb_settle >= WRB_TREMOR_SAMPLES &&
+            s_d2_count >= WRB_TREMOR_SAMPLES) {
+          // ~0.44s settled at the new pose: hand-tremor check (RTW-style)
+          int64_t thresh = (int64_t)WRB_TREMOR_SAMPLES *
+                           WRB_TREMOR_RMS_MG * WRB_TREMOR_RMS_MG;
+          bool held = s_d2_sumsq >= thresh;
+          int32_t nx = x, ny = y, nz = z;
+          s_rb_active = false;
+          s_rb_still = 0;
+          s_rb_settle = 0;
+          if (held) {
+            // hand held in the air: genuine raise-to-view
+            if (smart_light_can_fire(sample64)) {
+              s_last_light_ms = sample64;
+              light_enable_interaction();
+              lit_path = 2;
+              APP_LOG(APP_LOG_LEVEL_INFO,
+                      "SOLUNAR_LIGHT trigger path=B sens=%d sumsq=%d",
+                      s_raise_sens, (int)s_d2_sumsq);
+            } else {
+              APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_LIGHT cooldown_skip path=B sens=%d", s_raise_sens);
+            }
+          } else {
+            // palm resting face-up on the bed: too still to be held.
+            // Adopt it as the new resting baseline; do NOT light.
+            s_rb_bx = nx; s_rb_by = ny; s_rb_bz = nz;
+            s_rb_valid = true;
+            APP_LOG(APP_LOG_LEVEL_INFO,
+                    "SOLUNAR_LIGHT path_b_still_adopt sens=%d sumsq=%d",
+                    s_raise_sens, (int)s_d2_sumsq);
+          }
+        }
+      } else {
+        s_rb_settle = 0;
+      }
+    } else {
+      s_rb_settle = 0;
+    }
+  }
+
+  return lit_path;
 }
 
 static void arm_bezel_candidate(uint64_t ts_ms, bool from_hw_tap) {
@@ -2673,11 +2665,8 @@ static void accel_data_handler(AccelData *data, uint32_t num_samples) {
                     : 0;
 
       // Always-on 50 Hz bezel knock detector with waveform + +/-300 ms wrist-raise guardrail
-      bool tap_confirmed = false;
       if (s_bezel_cand.active) {
-        if (step_bezel_candidate(x, y, z, jerk, sample_ms)) {
-          tap_confirmed = true;
-        }
+        step_bezel_candidate(x, y, z, jerk, sample_ms);
       } else {
         int max_d1 = dx;
         if (dy > max_d1) max_d1 = dy;
@@ -2690,9 +2679,10 @@ static void accel_data_handler(AccelData *data, uint32_t num_samples) {
         }
       }
 
-      // Optional Smart Raise Light (relative-rotation detector, never opens detail page);
+      // Dual-path Smart Raise Light (Suunto Core Like v0.9.28, never opens detail page);
       // also counts as looking when lying down so animation wakes via 10 s window.
-      if (!tap_confirmed && step_smart_raise_light(x, y, z, jerk, sample_ms)) {
+      int lit_path = step_smart_raise_light(x, y, z, jerk, sample_ms);
+      if (lit_path > 0) {
         if (s_anim_mode == ANIM_MODE_LOOKING && window_stack_get_top_window() == s_win) {
           trigger_interact_window("smart_raise");
         }
@@ -2721,6 +2711,54 @@ static void tap_supplement_cb(AccelAxisType axis, int32_t dir) {
   (void)axis; (void)dir;
   arm_bezel_candidate(now_epoch_ms(), true);
 }
+
+static void apply_accel_subscription(void) {
+  bool want_accel = !s_in_deep_sleep;
+  if (!want_accel) {
+    if (s_accel_subscribed) {
+      accel_tap_service_unsubscribe();
+      accel_data_service_unsubscribe();
+      s_accel_subscribed = false;
+    }
+    s_gaze_viewing = false;
+    s_gaze_view_cnt = 0;
+    s_gaze_away_cnt = 0;
+    freeze_animation("deep_sleep");
+    return;
+  }
+  if (!s_accel_subscribed) {
+    bezel_reset_state();
+    smart_raise_reset();
+    s_accel_has_prev = false;
+    s_accel_has_prev2 = false;
+    s_gaze_view_cnt = 0;
+    s_gaze_away_cnt = 0;
+    accel_service_set_sampling_rate(ACCEL_SAMPLING_50HZ);
+    accel_data_service_subscribe(BEZEL_ACCEL_BATCH_SIZE, accel_data_handler);
+    accel_tap_service_subscribe(tap_supplement_cb);
+    s_accel_subscribed = true;
+  }
+}
+
+#if defined(PBL_HEALTH)
+static void update_sleep_pause(void) {
+  HealthActivityMask act = health_service_peek_current_activities();
+  bool deep = s_sleep_pause && ((act & HealthActivityRestfulSleep) != 0);
+  if (deep != s_in_deep_sleep) {
+    s_in_deep_sleep = deep;
+    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_SLEEP pause=%d act=%u",
+            s_in_deep_sleep ? 1 : 0, (unsigned)act);
+    apply_accel_subscription();
+  }
+}
+
+static void health_handler(HealthEventType event, void *context) {
+  (void)context;
+  if (event == HealthEventSleepUpdate || event == HealthEventSignificantUpdate) {
+    update_sleep_pause();
+  }
+}
+#endif
 
 /* ------------------------------------------------------------ messaging */
 
@@ -2763,10 +2801,24 @@ static void inbox(DictionaryIterator *it, void *ctx) {
     persist_write_int(PERSIST_DATA_REFRESH, s_data_refresh);
   }
   if ((t = dict_find(it, MESSAGE_KEY_SmartRaiseLight))) {
-    s_smart_light = parse_tuple_int(t, 0) != 0;
+    s_smart_light = parse_tuple_int(t, 1) != 0;
     persist_write_int(PERSIST_SMART_LIGHT, s_smart_light ? 1 : 0);
     smart_raise_reset();
     APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_CFG set smart_light=%d", s_smart_light ? 1 : 0);
+  }
+  if ((t = dict_find(it, MESSAGE_KEY_RaiseSensitivity))) {
+    s_raise_sens = normalize_raise_sens(parse_tuple_int(t, 0));
+    persist_write_int(PERSIST_RAISE_SENS, s_raise_sens);
+    smart_raise_reset();
+    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_CFG set raise_sens=%d", s_raise_sens);
+  }
+  if ((t = dict_find(it, MESSAGE_KEY_SleepPause))) {
+    s_sleep_pause = parse_tuple_int(t, 1) != 0;
+    persist_write_int(PERSIST_SLEEP_PAUSE, s_sleep_pause ? 1 : 0);
+#if defined(PBL_HEALTH)
+    update_sleep_pause();
+#endif
+    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_CFG set sleep_pause=%d", s_sleep_pause ? 1 : 0);
   }
 #define GETI(key, field) \
   if ((t = dict_find(it, key))) { s_data.field = t->value->int32; got_data = true; }
@@ -2866,8 +2918,14 @@ static void init(void) {
   if (persist_exists(PERSIST_SMART_LIGHT)) {
     s_smart_light = persist_read_int(PERSIST_SMART_LIGHT) != 0;
   }
-  APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_CFG init smart_light=%d anim_mode=%d",
-          s_smart_light ? 1 : 0, s_anim_mode);
+  if (persist_exists(PERSIST_RAISE_SENS)) {
+    s_raise_sens = normalize_raise_sens(persist_read_int(PERSIST_RAISE_SENS));
+  }
+  if (persist_exists(PERSIST_SLEEP_PAUSE)) {
+    s_sleep_pause = persist_read_int(PERSIST_SLEEP_PAUSE) != 0;
+  }
+  APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_CFG init smart_light=%d raise_sens=%d sleep_pause=%d anim_mode=%d",
+          s_smart_light ? 1 : 0, s_raise_sens, s_sleep_pause ? 1 : 0, s_anim_mode);
 
   s_win = window_create();
   window_set_window_handlers(s_win, (WindowHandlers){
@@ -2891,12 +2949,16 @@ static void init(void) {
 
   tick_timer_service_subscribe(MINUTE_UNIT, minute_tick_cb);
 
+  // Health deep-sleep monitor (initial peek BEFORE first accel subscription so
+  // launching/returning during deep sleep starts paused).
+#if defined(PBL_HEALTH)
+  if (health_service_events_subscribe(health_handler, NULL)) {
+    s_health_subscribed = true;
+  }
+  update_sleep_pause();
+#endif
   // Always-on 50 Hz bezel-tap detector + gaze-driven animation & Smart Raise Light feed
-  bezel_reset_state();
-  smart_raise_reset();
-  accel_service_set_sampling_rate(ACCEL_SAMPLING_50HZ);
-  accel_data_service_subscribe(BEZEL_ACCEL_BATCH_SIZE, accel_data_handler);
-  accel_tap_service_subscribe(tap_supplement_cb);
+  apply_accel_subscription();
   app_focus_service_subscribe_handlers((AppFocusHandlers){
     .did_focus = on_app_focus,
   });
@@ -2905,8 +2967,17 @@ static void init(void) {
 static void deinit(void) {
   stop_anim_timers();
   app_focus_service_unsubscribe();
-  accel_tap_service_unsubscribe();
-  accel_data_service_unsubscribe();
+  if (s_accel_subscribed) {
+    accel_tap_service_unsubscribe();
+    accel_data_service_unsubscribe();
+    s_accel_subscribed = false;
+  }
+#if defined(PBL_HEALTH)
+  if (s_health_subscribed) {
+    health_service_events_unsubscribe();
+    s_health_subscribed = false;
+  }
+#endif
   tick_timer_service_unsubscribe();
   layer_destroy(s_scene);
   layer_destroy(s_detail_layer);

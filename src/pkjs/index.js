@@ -125,7 +125,42 @@ var clayConfig = [
         type: 'toggle',
         messageKey: 'SmartRaiseLight',
         label: '智能抬腕亮屏 / Smart Raise Light',
-        defaultValue: false
+        description: '仅当检测到真正抬腕看表时点亮背光（波形判别区分乱晃）；默认开启。 / Lights the backlight only on a true wrist-raise-to-view (waveform-verified); on by default.',
+        defaultValue: true
+      },
+      {
+        type: 'select',
+        messageKey: 'RaiseSensitivity',
+        label: '亮屏灵敏度 / Raise Sensitivity',
+        description: '越激进越跟手，误亮越多。 / More aggressive = more responsive, more false lights.',
+        defaultValue: '0',
+        options: [
+          { label: '保守 / Conservative', value: '0' },
+          { label: '正常 / Normal', value: '1' },
+          { label: '激进 / Aggressive', value: '2' }
+        ]
+      },
+      {
+        type: 'text',
+        id: 'RaiseSensInfo0',
+        defaultValue: '保守：适合站立和坐着时使用；躺着不会亮，几乎不误亮。 / Conservative: best for standing and sitting; will not light when lying down, and almost never false-lights.'
+      },
+      {
+        type: 'text',
+        id: 'RaiseSensInfo1',
+        defaultValue: '正常：站、坐、躺都能亮，灵敏和误亮之间取平衡。 / Normal: works standing, sitting, and lying down — a balance of responsiveness and false-light control.'
+      },
+      {
+        type: 'text',
+        id: 'RaiseSensInfo2',
+        defaultValue: '激进：最跟手，轻微抬腕就亮；但走路摆臂等动作也更容易误亮。 / Aggressive: lights on the slightest raise; arm swings and similar motion may also false-light it.'
+      },
+      {
+        type: 'toggle',
+        messageKey: 'SleepPause',
+        label: '深睡暂停 / Pause in deep sleep',
+        description: 'Pebble Health 判定深睡时停止抬腕采样，省电且不被翻身误亮；默认开启。 / Stops raise detection while Pebble Health reports deep sleep — saves battery and prevents roll-over false lights; on by default.',
+        defaultValue: true
       }
     ]
   },
