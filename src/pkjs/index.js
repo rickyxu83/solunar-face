@@ -16,6 +16,9 @@
 
 var Clay = require('@rebble/clay');
 var sol = require('./solunar');
+var i18nData = require('./i18n');
+var I18N = i18nData.I18N;
+var LANG_OPTIONS = i18nData.LANG_OPTIONS;
 
 var DEFAULT_REFRESH_MIN = 30;
 var DEFAULT_WEATHER_SOURCE = 'auto'; // 'auto' (plugin first) | 'openmeteo'
@@ -98,68 +101,43 @@ function loadSavedSettings() {
 var clayConfig = [
   {
     type: 'heading',
-    defaultValue: 'Solunar Cove 设置 / Settings'
+    id: 'Heading',
+    size: 1,
+    defaultValue: 'Solunar Cove 设置'
+  },
+  {
+    type: 'section',
+    items: [
+      {
+        type: 'select',
+        messageKey: 'Lang',
+        defaultValue: 'zh',
+        label: '语言 / Language',
+        description: '同时设置本菜单与手表详情页、状态栏的显示语言',
+        options: LANG_OPTIONS
+      }
+    ]
   },
   {
     type: 'section',
     items: [
       {
         type: 'heading',
-        defaultValue: '显示 / Display'
+        id: 'SecDisplay',
+        defaultValue: '显示'
       },
       {
         type: 'toggle',
         messageKey: 'Invert',
-        label: '反色 / Invert',
-        description: '仅作用于底部状态栏与详情页文字区；像素场景保持彩色。 / Affects the bottom dock and detail page text area only; the pixel scene stays colored.',
+        label: '反色',
+        description: '仅作用于底部状态栏与详情页文字区；像素场景保持彩色',
         defaultValue: false
       },
       {
         type: 'toggle',
         messageKey: 'PressureShow',
-        label: '气压显示 / Show pressure',
-        description: '在详情页显示气压与近 3 小时趋势（获取失败时自动隐藏）。 / Show barometric pressure and 3h trend on the detail page (hidden automatically when fetch fails).',
-        defaultValue: true
-      },
-      {
-        type: 'toggle',
-        messageKey: 'SmartRaiseLight',
-        label: '智能抬腕亮屏 / Smart Raise Light',
-        description: '仅当检测到真正抬腕看表时点亮背光（波形判别区分乱晃）；默认开启。 / Lights the backlight only on a true wrist-raise-to-view (waveform-verified); on by default.',
-        defaultValue: true
-      },
-      {
-        type: 'select',
-        messageKey: 'RaiseSensitivity',
-        label: '亮屏灵敏度 / Raise Sensitivity',
-        description: '越激进越跟手，误亮越多。 / More aggressive = more responsive, more false lights.',
-        defaultValue: '0',
-        options: [
-          { label: '保守 / Conservative', value: '0' },
-          { label: '正常 / Normal', value: '1' },
-          { label: '激进 / Aggressive', value: '2' }
-        ]
-      },
-      {
-        type: 'text',
-        id: 'RaiseSensInfo0',
-        defaultValue: '保守：适合站立和坐着时使用；躺着不会亮，几乎不误亮。 / Conservative: best for standing and sitting; will not light when lying down, and almost never false-lights.'
-      },
-      {
-        type: 'text',
-        id: 'RaiseSensInfo1',
-        defaultValue: '正常：站、坐、躺都能亮，灵敏和误亮之间取平衡。 / Normal: works standing, sitting, and lying down — a balance of responsiveness and false-light control.'
-      },
-      {
-        type: 'text',
-        id: 'RaiseSensInfo2',
-        defaultValue: '激进：最跟手，轻微抬腕就亮；但走路摆臂等动作也更容易误亮。 / Aggressive: lights on the slightest raise; arm swings and similar motion may also false-light it.'
-      },
-      {
-        type: 'toggle',
-        messageKey: 'SleepPause',
-        label: '深睡暂停 / Pause in deep sleep',
-        description: 'Pebble Health 判定深睡时停止抬腕采样，省电且不被翻身误亮；默认开启。 / Stops raise detection while Pebble Health reports deep sleep — saves battery and prevents roll-over false lights; on by default.',
+        label: '气压显示',
+        description: '在详情页显示气压与近 3 小时趋势（获取失败时自动隐藏）',
         defaultValue: true
       }
     ]
@@ -169,65 +147,218 @@ var clayConfig = [
     items: [
       {
         type: 'heading',
-        defaultValue: '省电与刷新 / Power & Refresh'
+        id: 'SecAnim',
+        defaultValue: '动画'
       },
       {
         type: 'select',
         messageKey: 'AnimMode',
-        label: '动画 / Animation',
-        description: '「仅看表时」在抬腕看表或交互时播放动画，放下手腕后自动静止省电；数据刷新不受影响。 / While looking plays animation only while viewing or interacting with the watch and freezes when lowered to save battery; data refreshes continue normally.',
+        label: '动画',
+        description: '「仅看表时」在抬腕看表或交互时播放动画，放下手腕后自动静止省电；数据刷新不受影响',
         defaultValue: '1',
         options: [
-          { label: '仅看表时（默认） / While looking (Default)', value: '1' },
-          { label: '关闭 / Off', value: '0' }
+          { label: '仅看表时（默认）', value: '1' },
+          { label: '关闭', value: '0' }
         ]
       },
       {
         type: 'select',
         messageKey: 'AnimDuration',
-        label: '动画时长 / Animation length',
-        description: '每次抬腕看表或交互后动画播放的最长时长；到时自动静止省电，重新抬腕即再次播放。 / Maximum duration per viewing or interaction before freezing to save battery; raise wrist again to replay.',
+        label: '动画时长',
+        description: '每次看表或交互后动画播放的最长时长；到时自动静止省电，重新抬腕即再次播放',
         defaultValue: '8',
         options: [
-          { label: '5 秒 / 5 seconds', value: '5' },
-          { label: '8 秒（默认） / 8 seconds (Default)', value: '8' },
-          { label: '15 秒 / 15 seconds', value: '15' },
-          { label: '直到放下手腕 / Until you look away', value: '0' }
+          { label: '5 秒', value: '5' },
+          { label: '8 秒（默认）', value: '8' },
+          { label: '15 秒', value: '15' },
+          { label: '直到放下手腕', value: '0' }
+        ]
+      }
+    ]
+  },
+  {
+    type: 'section',
+    items: [
+      {
+        type: 'heading',
+        id: 'SecRaiseLight',
+        defaultValue: '抬腕亮屏'
+      },
+      {
+        type: 'toggle',
+        messageKey: 'SmartRaiseLight',
+        label: '智能抬腕亮屏',
+        description: '仅当检测到真正抬腕看表时点亮背光（波形判别区分乱晃）；默认开启',
+        defaultValue: true
+      },
+      {
+        type: 'select',
+        messageKey: 'RaiseSensitivity',
+        label: '亮屏灵敏度',
+        description: '越激进越跟手，误亮越多',
+        defaultValue: '0',
+        options: [
+          { label: '保守', value: '0' },
+          { label: '正常', value: '1' },
+          { label: '激进', value: '2' }
+        ]
+      },
+      {
+        type: 'text',
+        id: 'RaiseSensInfo0',
+        defaultValue: '保守：适合站立和坐着时使用；躺着不会亮，几乎不误亮。'
+      },
+      {
+        type: 'text',
+        id: 'RaiseSensInfo1',
+        defaultValue: '正常：站、坐、躺都能亮，灵敏和误亮之间取平衡。'
+      },
+      {
+        type: 'text',
+        id: 'RaiseSensInfo2',
+        defaultValue: '激进：最跟手，轻微抬腕就亮；但走路摆臂等动作也更容易误亮。'
+      },
+      {
+        type: 'toggle',
+        messageKey: 'SleepPause',
+        label: '深睡暂停',
+        description: 'Pebble Health 判定深睡时停止抬腕采样，省电且不被翻身误亮；默认开启',
+        defaultValue: true
+      }
+    ]
+  },
+  {
+    type: 'section',
+    items: [
+      {
+        type: 'heading',
+        id: 'SecData',
+        defaultValue: '数据'
+      },
+      {
+        type: 'select',
+        messageKey: 'WeatherSource',
+        label: '天气来源',
+        description: '「自动」优先读取 Pebble 天气插件，不可用时自动回退 Open-Meteo；气压与 3 小时趋势由 Open-Meteo 补齐',
+        defaultValue: 'auto',
+        options: [
+          { label: '自动（优先 Pebble 插件）', value: 'auto' },
+          { label: '仅 Open-Meteo', value: 'openmeteo' }
         ]
       },
       {
         type: 'select',
         messageKey: 'DataRefresh',
-        label: '数据刷新间隔 / Data refresh',
-        description: '天气、气压与鱼讯数据的重算与拉取周期。 / How often weather, pressure and solunar data refresh.',
+        label: '数据刷新间隔',
+        description: '天气、气压与鱼讯数据的重算与拉取周期',
         defaultValue: '30',
         options: [
-          { label: '每 15 分钟 / Every 15 min', value: '15' },
-          { label: '每 30 分钟（默认） / Every 30 min (Default)', value: '30' },
-          { label: '每 60 分钟 / Every 60 min', value: '60' }
-        ]
-      },
-      {
-        type: 'select',
-        messageKey: 'WeatherSource',
-        label: '天气来源 / Weather source',
-        description: '「自动」优先读取 Pebble 天气插件，不可用时自动回退 Open-Meteo；气压与 3 小时趋势由 Open-Meteo 补齐。 / Auto uses Pebble weather plugins first and falls back to Open-Meteo when unavailable; pressure & 3h trend always use Open-Meteo.',
-        defaultValue: 'auto',
-        options: [
-          { label: '自动（优先 Pebble 插件） / Auto (Plugin first)', value: 'auto' },
-          { label: '仅 Open-Meteo / Open-Meteo only', value: 'openmeteo' }
+          { label: '每 15 分钟', value: '15' },
+          { label: '每 30 分钟（默认）', value: '30' },
+          { label: '每 60 分钟', value: '60' }
         ]
       }
     ]
   },
   {
     type: 'submit',
-    defaultValue: '保存 / Save'
+    id: 'Submit',
+    defaultValue: '保存'
   }
 ];
 
+function customClayFn() {
+  var clayConfig = this;
+  var currentLang = 'zh';
+
+  function pick(val, fb) {
+    return (typeof val === 'string' && val.length > 0) ? val : fb;
+  }
+
+  function applyLang(lang) {
+    currentLang = lang || 'zh';
+    var all = clayConfig.meta && clayConfig.meta.userData && clayConfig.meta.userData.i18n;
+    if (!all) { return; }
+    var en = all.en || {};
+    var dict = all[currentLang] || en;
+
+    var heading = clayConfig.getItemById('Heading');
+    var headingText = pick(dict.heading, en.heading);
+    if (heading && headingText) { heading.set(headingText); }
+    var submit = clayConfig.getItemById('Submit');
+    var submitText = pick(dict.submit, en.submit);
+    if (submit && submitText) { submit.set(submitText); }
+
+    for (var ri = 0; ri < 3; ri++) {
+      var rItem = clayConfig.getItemById('RaiseSensInfo' + ri);
+      var rText = pick(dict['raiseSensInfo' + ri], en['raiseSensInfo' + ri]);
+      if (rItem && rText) { rItem.set(rText); }
+    }
+
+    var enSecs = en.sections || {};
+    var dSecs = dict.sections || {};
+    var secIds = Object.keys(enSecs);
+    for (var s = 0; s < secIds.length; s++) {
+      var sid = secIds[s];
+      var secHeading = clayConfig.getItemById(sid);
+      var secText = pick(dSecs[sid], enSecs[sid]);
+      if (secHeading && secText) { secHeading.set(secText); }
+    }
+
+    var keys = Object.keys(en);
+    for (var k = 0; k < keys.length; k++) {
+      var key = keys[k];
+      if (key === 'heading' || key === 'submit' || key === 'sections' ||
+          key.indexOf('raiseSensInfo') === 0) { continue; }
+      var item = clayConfig.getItemByMessageKey(key);
+      if (!item || !item.$element || !item.$element[0]) { continue; }
+      var el = item.$element[0];
+      var enEntry = en[key] || {};
+      var entry = dict[key] || {};
+      var type = item.config && item.config.type;
+      var labelText = pick(entry.label, enEntry.label);
+      var descText = pick(entry.description, enEntry.description);
+
+      if (type === 'select') {
+        var sLabel = el.querySelector('.label');
+        if (sLabel && labelText) { sLabel.textContent = labelText; }
+        if (enEntry.options) {
+          var opts = el.querySelectorAll('option');
+          for (var j = 0; j < opts.length && j < enEntry.options.length; j++) {
+            opts[j].textContent = pick(entry.options && entry.options[j], enEntry.options[j]);
+          }
+          var sel = el.querySelector('select');
+          var valSpan = el.querySelector('.value');
+          if (sel && valSpan && opts[sel.selectedIndex]) {
+            valSpan.textContent = opts[sel.selectedIndex].textContent;
+          }
+        }
+      } else if (type === 'toggle') {
+        var tLabel = el.querySelector('.label');
+        if (tLabel && labelText) { tLabel.textContent = labelText; }
+      }
+      if (descText) {
+        var desc = el.querySelector('.description');
+        if (desc) { desc.textContent = descText; }
+      }
+    }
+  }
+
+  clayConfig.on(clayConfig.EVENTS.AFTER_BUILD, function() {
+    var langItem = clayConfig.getItemByMessageKey('Lang');
+    if (!langItem) { return; }
+    applyLang(langItem.get() || 'zh');
+    langItem.on('change', function() {
+      applyLang(langItem.get() || 'zh');
+    });
+  });
+}
+
 migrateLegacyClaySettings();
-var clay = new Clay(clayConfig);
+var clay = new Clay(clayConfig, customClayFn, {
+  autoHandleEvents: false,
+  userData: { i18n: I18N }
+});
 
 /* ---------------------------------------------------- Weather Mapping --- */
 
@@ -539,10 +670,22 @@ function scheduleRefresh(mins) {
   console.log('Solunar refresh interval set to ' + nextMin + ' min');
 }
 
+Pebble.addEventListener('showConfiguration', function() {
+  clay.meta = {
+    activeWatchInfo: Pebble.getActiveWatchInfo ? Pebble.getActiveWatchInfo() : null,
+    accountToken: Pebble.getAccountToken ? Pebble.getAccountToken() : '',
+    watchToken: Pebble.getWatchToken ? Pebble.getWatchToken() : '',
+    userData: { i18n: I18N }
+  };
+  Pebble.openURL(clay.generateUrl());
+});
+
 Pebble.addEventListener('webviewclosed', function(e) {
   if (!e || !e.response) return;
   try {
     var settings = clay.getSettings(e.response, false);
+    var dict = Clay.prepareSettingsForAppMessage(settings);
+    sendDict(dict);
     if (settings && settings.DataRefresh && settings.DataRefresh.value !== undefined) {
       var nextMin = normalizeRefreshMin(settings.DataRefresh.value);
       if (nextMin !== currentRefreshMin) {

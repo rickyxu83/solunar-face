@@ -21,6 +21,8 @@
 
 #include <pebble.h>
 #include <math.h>
+#include <string.h>
+#include "lang_i18n.h"
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -79,6 +81,7 @@ static bool wx_is_choppy(int w) {
 #define PERSIST_RAISE_SENS      9   // v0.1.15: 0 conservative (default), 1 normal, 2 aggressive
 #define PERSIST_SLEEP_PAUSE     10  // v0.1.15: 0 off, 1 pause in deep sleep (default)
 #define PERSIST_ANIM_DURATION   11  // v0.1.16: 5, 8 (default), 15 seconds, or 0 (until look away)
+#define PERSIST_LANG            12  // v0.1.17: LangId 0..13 (default LANG_EN until saved via Clay)
 
 enum {
   ANIM_MODE_OFF     = 0,
@@ -150,6 +153,22 @@ static bool s_health_subscribed = false;
 static int s_anim_mode = ANIM_MODE_LOOKING;         // 0 off, 1 while looking (default)
 static int s_anim_duration_sec = ANIM_DURATION_DEFAULT; // 5, 8 (default), 15, or 0 (until look away)
 static int s_data_refresh = 30;                     // 15, 30 (default), 60 minutes
+static LangId s_lang = LANG_EN;                     // Watch display language (default EN; follows Clay Lang)
+static GFont s_font_cjk = NULL;
+static GFont s_font_lat = NULL;
+
+static GFont watch_i18n_font(void) {
+  if (WATCH_I18N[s_lang].use_cjk_font) {
+    if (!s_font_cjk) {
+      s_font_cjk = fonts_load_custom_font(resource_get_handle(RESOURCE_ID_FONT_I18N_CJK_13));
+    }
+    return s_font_cjk;
+  }
+  if (!s_font_lat) {
+    s_font_lat = fonts_load_custom_font(resource_get_handle(RESOURCE_ID_FONT_I18N_LAT_13));
+  }
+  return s_font_lat;
+}
 
 static int normalize_raise_sens(int v) {
   if (v < 0 || v > 2) return 0;
@@ -1883,12 +1902,28 @@ static void scene_update(Layer *layer, GContext *ctx) {
   draw_arcade_clock(ctx, cx, cy, tbuf, clock_sc,
                     GColorWhite, GColorWhite, GColorPastelYellow, ink());
 
-  static const char *wd[7] = { "SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT" };
-  char dbuf[20];
-  snprintf(dbuf, sizeof(dbuf), "%s %02d.%02d", wd[lt->tm_wday],
+  const WatchStrings *ws = &WATCH_I18N[s_lang];
+  char dbuf[28];
+  snprintf(dbuf, sizeof(dbuf), "%s %02d.%02d", ws->wd[lt->tm_wday],
            lt->tm_mon + 1, lt->tm_mday);
-  int dw = px_string_width(dbuf, 2);
-  draw_px_string(ctx, (W - dw) / 2, cy + 25, dbuf, 2, cream(), ink());
+  if (s_lang == LANG_EN) {
+    int dw = px_string_width(dbuf, 2);
+    draw_px_string(ctx, (W - dw) / 2, cy + 25, dbuf, 2, cream(), ink());
+  } else {
+    GFont fnt = watch_i18n_font();
+    graphics_context_set_text_color(ctx, ink());
+    graphics_draw_text(ctx, dbuf, fnt, GRect(1, cy + 24, W, 18),
+                       GTextOverflowModeTrailingEllipsis, GTextAlignmentCenter, NULL);
+    graphics_draw_text(ctx, dbuf, fnt, GRect(-1, cy + 24, W, 18),
+                       GTextOverflowModeTrailingEllipsis, GTextAlignmentCenter, NULL);
+    graphics_draw_text(ctx, dbuf, fnt, GRect(0, cy + 25, W, 18),
+                       GTextOverflowModeTrailingEllipsis, GTextAlignmentCenter, NULL);
+    graphics_draw_text(ctx, dbuf, fnt, GRect(0, cy + 23, W, 18),
+                       GTextOverflowModeTrailingEllipsis, GTextAlignmentCenter, NULL);
+    graphics_context_set_text_color(ctx, cream());
+    graphics_draw_text(ctx, dbuf, fnt, GRect(0, cy + 24, W, 18),
+                       GTextOverflowModeTrailingEllipsis, GTextAlignmentCenter, NULL);
+  }
 
   // ---- unified RPG dark-slate & warm-gold framed footer plaque ----
   GColor dock_bg  = s_invert ? cream() : ink();
@@ -1927,35 +1962,49 @@ static void scene_update(Layer *layer, GContext *ctx) {
   px_rect(ctx, cur_x,     rib_y,     1, 5, GColorWhite);
 
   // 2) Color-coded Solunar Status Pill Row
-  char msg[32];
+  char msg[48];
   GColor pill_bg, pill_fg;
   if (!fresh) {
-    snprintf(msg, sizeof(msg), "WAITING FOR GPS");
+    snprintf(msg, sizeof(msg), "%s", ws->waiting_gps);
     pill_bg = GColorDarkGray; pill_fg = GColorWhite;
   } else if (ps == PERIOD_MAJOR) {
-    snprintf(msg, sizeof(msg), "MAJOR! %dM LEFT", left_min);
+    snprintf(msg, sizeof(msg), ws->major_left_fmt, left_min);
     pill_bg = GColorChromeYellow; pill_fg = ink();
   } else if (ps == PERIOD_MINOR) {
-    snprintf(msg, sizeof(msg), "MINOR %dM LEFT", left_min);
+    snprintf(msg, sizeof(msg), ws->minor_left_fmt, left_min);
     pill_bg = GColorMayGreen; pill_fg = ink();
   } else {
     int nxt = next_period_start();
     if (nxt >= 0) {
       char b[8]; fmt_time(nxt, b, sizeof(b));
-      snprintf(msg, sizeof(msg), "NEXT BITE %s", b);
+      snprintf(msg, sizeof(msg), ws->next_bite_fmt, b);
     } else {
-      snprintf(msg, sizeof(msg), "CALM... ZZZ");
+      snprintf(msg, sizeof(msg), "%s", ws->calm);
     }
     pill_bg = s_invert ? ink() : GColorOxfordBlue;
     pill_fg = cream();
   }
   int st_y = DOCK_Y + 12;
-  int mw = px_string_width(msg, 2);
-  int pw = mw + 14;
-  int px0 = (W - pw) / 2;
-  graphics_context_set_fill_color(ctx, pill_bg);
-  graphics_fill_rect(ctx, GRect(px0, st_y, pw, 12), 2, GCornersAll);
-  draw_px_plain(ctx, px0 + 7, st_y + 1, msg, 2, pill_fg);
+  if (s_lang == LANG_EN) {
+    int mw = px_string_width(msg, 2);
+    int pw = mw + 14;
+    int px0 = (W - pw) / 2;
+    graphics_context_set_fill_color(ctx, pill_bg);
+    graphics_fill_rect(ctx, GRect(px0, st_y, pw, 12), 2, GCornersAll);
+    draw_px_plain(ctx, px0 + 7, st_y + 1, msg, 2, pill_fg);
+  } else {
+    GFont fnt = watch_i18n_font();
+    GSize sz = graphics_text_layout_get_content_size(
+      msg, fnt, GRect(0, 0, W - 20, 18), GTextOverflowModeTrailingEllipsis, GTextAlignmentCenter);
+    int pw = sz.w + 14;
+    if (pw > W - 12) pw = W - 12;
+    int px0 = (W - pw) / 2;
+    graphics_context_set_fill_color(ctx, pill_bg);
+    graphics_fill_rect(ctx, GRect(px0, st_y - 1, pw, 14), 2, GCornersAll);
+    graphics_context_set_text_color(ctx, pill_fg);
+    graphics_draw_text(ctx, msg, fnt, GRect(px0 + 2, st_y - 2, pw - 4, 16),
+                       GTextOverflowModeTrailingEllipsis, GTextAlignmentCenter, NULL);
+  }
 
   // 3) Crisp Iconized Bottom Metrics Row (Sunrise · Sunset · Moon% · Score)
   int met_y = DOCK_Y + 27;
@@ -2008,17 +2057,20 @@ static void scene_update(Layer *layer, GContext *ctx) {
 
 /* ------------------------------------------------------------ detail page */
 
-static const char *phase_name(int idx) {
-  static const char *names[8] = {
-    "NEW", "WAX.CRESC", "FIRST QTR", "WAX.GIBB",
-    "FULL", "WAN.GIBB", "LAST QTR", "WAN.CRESC"
-  };
-  return names[idx & 7];
+static void detail_draw_i18n_row(GContext *ctx, GFont fnt, int x, int y, int w,
+                                 const char *text, GColor fg, GTextAlignment align) {
+  graphics_context_set_text_color(ctx, fg);
+  graphics_draw_text(ctx, text, fnt, GRect(x, y - 2, w, 18),
+                     GTextOverflowModeTrailingEllipsis, align, NULL);
 }
 
 static void detail_update(Layer *layer, GContext *ctx) {
   GRect b = layer_get_bounds(layer);
   bool fresh = data_fresh();
+  const WatchStrings *ws = &WATCH_I18N[s_lang];
+  bool is_en = (s_lang == LANG_EN);
+  GFont fnt = is_en ? NULL : watch_i18n_font();
+
   GColor bg = s_invert ? cream() : ink();
   GColor fg = s_invert ? ink() : cream();
   graphics_context_set_fill_color(ctx, bg);
@@ -2027,21 +2079,38 @@ static void detail_update(Layer *layer, GContext *ctx) {
   graphics_draw_rect(ctx, GRect(5, 5, b.size.w - 10, b.size.h - 10));
 
   int y = 14;
-  int tw = px_string_width("== TODAY ==", 2);
-  draw_px_string(ctx, (b.size.w - tw) / 2, y, "== TODAY ==", 2, fg,
-                 s_invert ? cream() : rgb(120, 100, 140));
+  if (is_en) {
+    int tw = px_string_width(ws->detail_title, 2);
+    draw_px_string(ctx, (b.size.w - tw) / 2, y, ws->detail_title, 2, fg,
+                   s_invert ? cream() : rgb(120, 100, 140));
+  } else {
+    detail_draw_i18n_row(ctx, fnt, 10, y, b.size.w - 20, ws->detail_title, fg, GTextAlignmentCenter);
+    px_rect(ctx, 24, y + 16, b.size.w - 48, 1, s_invert ? ink() : GColorChromeYellow);
+  }
   y += 16 + 10;
-  char line[48], a[8], e[8];
-  int lx = 16;
+
+  char line[64], a[8], e[8];
+#if defined(PBL_RECT)
+  int lx = is_en ? 16 : 14;
+  int row_w = b.size.w - lx - 10;
+#else
+  int lx = is_en ? 16 : 36;
+  int row_w = b.size.w - lx * 2;
+#endif
 
   if (!fresh) {
-    int w1 = px_string_width("WAITING FOR", 2);
-    int w2 = px_string_width("GPS DATA...", 2);
-    draw_px_plain(ctx, (b.size.w - w1) / 2, y + 20, "WAITING FOR", 2, fg);
-    draw_px_plain(ctx, (b.size.w - w2) / 2, y + 34, "GPS DATA...", 2, fg);
+    if (is_en) {
+      int w1 = px_string_width(ws->detail_wait1, 2);
+      int w2 = px_string_width(ws->detail_wait2, 2);
+      draw_px_plain(ctx, (b.size.w - w1) / 2, y + 20, ws->detail_wait1, 2, fg);
+      draw_px_plain(ctx, (b.size.w - w2) / 2, y + 34, ws->detail_wait2, 2, fg);
+    } else {
+      detail_draw_i18n_row(ctx, fnt, 12, y + 20, b.size.w - 24, ws->detail_wait1, fg, GTextAlignmentCenter);
+      detail_draw_i18n_row(ctx, fnt, 12, y + 38, b.size.w - 24, ws->detail_wait2, fg, GTextAlignmentCenter);
+    }
     y += 56;
   } else {
-    const char *lbl[4] = { "MAJOR", "MAJOR", "MINOR", "MINOR" };
+    const char *lbl[4] = { ws->lbl_major, ws->lbl_major, ws->lbl_minor, ws->lbl_minor };
     int32_t ss[4] = { s_data.maj_s[0], s_data.maj_s[1], s_data.min_s[0], s_data.min_s[1] };
     int32_t ee[4] = { s_data.maj_e[0], s_data.maj_e[1], s_data.min_e[0], s_data.min_e[1] };
     for (int i = 0; i < 4; i++) {
@@ -2051,18 +2120,24 @@ static void detail_update(Layer *layer, GContext *ctx) {
       snprintf(line, sizeof(line), "%s  %s-%s", lbl[i], a, e);
       GColor dot = (i < 2) ? GColorChromeYellow : GColorMayGreen;
       px_rect(ctx, lx, y + 2, 8, 8, dot);
-      draw_px_plain(ctx, lx + 14, y, line, 2, fg);
+      if (is_en) {
+        draw_px_plain(ctx, lx + 14, y, line, 2, fg);
+      } else {
+        detail_draw_i18n_row(ctx, fnt, lx + 13, y, row_w - 13, line, fg, GTextAlignmentLeft);
+      }
       y += 16;
     }
     fmt_time(s_data.moonrise_min, a, sizeof(a));
     fmt_time(s_data.moonset_min, e, sizeof(e));
-    snprintf(line, sizeof(line), "RISE %s  SET %s", a, e);
-    draw_px_plain(ctx, lx, y, line, 2, fg);
+    snprintf(line, sizeof(line), ws->rise_set_fmt, a, e);
+    if (is_en) draw_px_plain(ctx, lx, y, line, 2, fg);
+    else       detail_draw_i18n_row(ctx, fnt, lx, y, row_w, line, fg, GTextAlignmentLeft);
     y += 16;
     fmt_time(s_data.transit_up, a, sizeof(a));
     fmt_time(s_data.transit_down, e, sizeof(e));
-    snprintf(line, sizeof(line), "TRANSIT %s / %s", a, e);
-    draw_px_plain(ctx, lx, y, line, 2, fg);
+    snprintf(line, sizeof(line), ws->transit_fmt, a, e);
+    if (is_en) draw_px_plain(ctx, lx, y, line, 2, fg);
+    else       detail_draw_i18n_row(ctx, fnt, lx, y, row_w, line, fg, GTextAlignmentLeft);
     y += 16;
   }
 
@@ -2070,24 +2145,27 @@ static void detail_update(Layer *layer, GContext *ctx) {
   double ill = fresh ? s_data.moon_illum / 100.0 : (1 - cos(2 * M_PI * age / SYNODIC_D)) / 2;
   int pidx = (int)(age / (SYNODIC_D / 8) + 0.5) % 8;
   draw_moon(ctx, lx + 6, y + 6, 5, age, false);
-  snprintf(line, sizeof(line), "%s", phase_name(pidx));
-  draw_px_plain(ctx, lx + 16, y, line, 2, fg);
+  snprintf(line, sizeof(line), "%s", ws->phase[pidx & 7]);
+  if (is_en) draw_px_plain(ctx, lx + 16, y, line, 2, fg);
+  else       detail_draw_i18n_row(ctx, fnt, lx + 16, y, row_w - 16, line, fg, GTextAlignmentLeft);
   y += 16;
   int age_x10 = (int)(age * 10 + 0.5);
-  snprintf(line, sizeof(line), "AGE %d.%dd  ILLUM %d%%", age_x10 / 10,
+  snprintf(line, sizeof(line), ws->age_illum_fmt, age_x10 / 10,
            age_x10 % 10, (int)(ill * 100 + 0.5));
-  draw_px_plain(ctx, lx, y, line, 2, fg);
+  if (is_en) draw_px_plain(ctx, lx, y, line, 2, fg);
+  else       detail_draw_i18n_row(ctx, fnt, lx, y, row_w, line, fg, GTextAlignmentLeft);
   y += 16;
   if (fresh) {
-    snprintf(line, sizeof(line), "SCORE %d/100", (int)s_data.score);
-    draw_px_plain(ctx, lx, y, line, 2, fg);
+    snprintf(line, sizeof(line), ws->score_fmt, (int)s_data.score);
+    if (is_en) draw_px_plain(ctx, lx, y, line, 2, fg);
+    else       detail_draw_i18n_row(ctx, fnt, lx, y, row_w, line, fg, GTextAlignmentLeft);
     y += 16;
     if (s_show_press && s_data.press_valid) {
-      const char *tr = s_data.press_trend == 1 ? "UP" :
-                       s_data.press_trend == 2 ? "DOWN" : "STEADY";
-      snprintf(line, sizeof(line), "PRESS %d.%dhPa %s", (int)(s_data.press_x10 / 10),
-               (int)(s_data.press_x10 % 10), tr);
-      draw_px_plain(ctx, lx, y, line, 2, fg);
+      int tr_idx = (s_data.press_trend == 1) ? 1 : (s_data.press_trend == 2) ? 2 : 0;
+      snprintf(line, sizeof(line), ws->press_fmt, (int)(s_data.press_x10 / 10),
+               (int)(s_data.press_x10 % 10), ws->trend[tr_idx]);
+      if (is_en) draw_px_plain(ctx, lx, y, line, 2, fg);
+      else       detail_draw_i18n_row(ctx, fnt, lx, y, row_w, line, fg, GTextAlignmentLeft);
       y += 16;
     }
   }
@@ -2913,6 +2991,16 @@ static void inbox(DictionaryIterator *it, void *ctx) {
 #endif
     APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_CFG set sleep_pause=%d", s_sleep_pause ? 1 : 0);
   }
+  if ((t = dict_find(it, MESSAGE_KEY_Lang))) {
+    if (t->type == TUPLE_CSTRING && t->length > 0) {
+      s_lang = parse_lang_code(t->value->cstring);
+    } else {
+      s_lang = normalize_lang_id(parse_tuple_int(t, LANG_EN));
+    }
+    persist_write_int(PERSIST_LANG, (int)s_lang);
+    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_CFG set lang=%s(%d)",
+            WATCH_I18N[s_lang].code, (int)s_lang);
+  }
 #define GETI(key, field) \
   if ((t = dict_find(it, key))) { s_data.field = t->value->int32; got_data = true; }
   GETI(MESSAGE_KEY_DataDate, data_date)
@@ -3020,8 +3108,11 @@ static void init(void) {
   if (persist_exists(PERSIST_SLEEP_PAUSE)) {
     s_sleep_pause = persist_read_int(PERSIST_SLEEP_PAUSE) != 0;
   }
-  APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_CFG init smart_light=%d raise_sens=%d sleep_pause=%d anim_mode=%d anim_dur=%d",
-          s_smart_light ? 1 : 0, s_raise_sens, s_sleep_pause ? 1 : 0, s_anim_mode, s_anim_duration_sec);
+  if (persist_exists(PERSIST_LANG)) {
+    s_lang = normalize_lang_id(persist_read_int(PERSIST_LANG));
+  }
+  APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_CFG init smart_light=%d raise_sens=%d sleep_pause=%d anim_mode=%d anim_dur=%d lang=%s",
+          s_smart_light ? 1 : 0, s_raise_sens, s_sleep_pause ? 1 : 0, s_anim_mode, s_anim_duration_sec, WATCH_I18N[s_lang].code);
 
   s_win = window_create();
   window_set_window_handlers(s_win, (WindowHandlers){
@@ -3079,6 +3170,8 @@ static void deinit(void) {
   layer_destroy(s_detail_layer);
   window_destroy(s_win);
   window_destroy(s_detail_win);
+  if (s_font_cjk) { fonts_unload_custom_font(s_font_cjk); s_font_cjk = NULL; }
+  if (s_font_lat) { fonts_unload_custom_font(s_font_lat); s_font_lat = NULL; }
 }
 
 int main(void) {

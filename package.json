@@ -6,7 +6,7 @@
   "keywords": ["pebble-app"],
   "name": "solunar-face",
   "private": true,
-  "version": "0.1.16",
+  "version": "0.1.17",
   "pebble": {
     "capabilities": ["configurable"],
     "displayName": "Solunar Cove",
@@ -46,7 +46,8 @@
       "AnimMode",
       "RaiseSensitivity",
       "SleepPause",
-      "AnimDuration"
+      "AnimDuration",
+      "Lang"
     ],
     "sdkVersion": "3",
     "targetPlatforms": ["emery", "gabbro"],
@@ -92,7 +93,18 @@
       "watchface": true
     },
     "resources": {
-      "media": []
+      "media": [
+        {
+          "type": "raw",
+          "name": "FONT_I18N_CJK_13",
+          "file": "fonts/i18n_cjk_13.pfo"
+        },
+        {
+          "type": "raw",
+          "name": "FONT_I18N_LAT_13",
+          "file": "fonts/i18n_lat_13.pfo"
+        }
+      ]
     }
   }
 }
