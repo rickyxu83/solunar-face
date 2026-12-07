@@ -81,14 +81,31 @@ static bool wx_is_choppy(int w) {
 #define PERSIST_SMART_LIGHT     7
 #define PERSIST_ANIM_MODE       8   // v0.1.13: 0 off, 1 while looking (default)
 #define PERSIST_RAISE_SENS      9   // v0.1.15: 0 conservative (default), 1 normal, 2 aggressive
-#define PERSIST_SLEEP_PAUSE     10  // v0.1.15: 0 off, 1 pause in deep sleep (default)
+#define PERSIST_SLEEP_PAUSE     10  // v0.1.15..v0.1.35 legacy; retired in v0.1.36 (RTW native = no sleep handling), never reuse
 #define PERSIST_ANIM_DURATION   11  // v0.1.16: 5, 8 (default), 15 seconds, or 0 (until look away)
 #define PERSIST_LANG            12  // v0.1.17: LangId 0..13 (default LANG_EN until saved via Clay)
-#define PERSIST_DIAG            13  // v0.1.18: Smart Raise Light diagnostics (Suunto v0.9.28 port)
+// PERSIST_DIAG key 13 (v0.1.18..v0.1.35 local diagnostics blob): retired in v0.1.36, never reuse
 #define PERSIST_DIAG_UPLOAD     14  // v0.1.27 private: 0 off (default), 1 test mode real-time upload
 #define PERSIST_DIAG_SESSION    15  // v0.1.27 private: uint32 session id (epoch seconds when turned on)
-#define PERSIST_LOWER_OFF       16  // v0.1.35 RTW exp: 0 off, 1 lower-off backlight cut (default ON)
+#define PERSIST_LOWER_OFF       16  // v0.1.35 RTW exp: legacy bool (migration source for PERSIST_LOWER_OFF_DELAY)
+#define PERSIST_RAISE_MODE      17  // v0.1.36 RTW: 0 Stand/Sit (A + R upright), 1 With Lying (A + R full + B, default)
+#define PERSIST_VIEW_ANGLE      18  // v0.1.36 RTW: 0 Standard (-530), 1 Lower (-380), 2 Flat (-230)
+#define PERSIST_LOWER_OFF_DELAY 19  // v0.1.36 RTW: 0 Off, 1 Now (default), 2 3s, 3 5s, 4 8s
+#define PERSIST_QUIET_TIME      20  // v0.1.36 RTW: 0 Off (default), 1 Respect Quiet Time
 #define DIAG_MAGIC              0xD1A6028u
+
+enum {
+  RAISE_MODE_STAND_SIT  = 0,  // RTW UPRIGHT_VIEW box only
+  RAISE_MODE_WITH_LYING = 1   // RTW UPRIGHT_VIEW + nighttime LYING_VIEW box (default)
+};
+
+enum {
+  LOWER_OFF_OFF = 0,
+  LOWER_OFF_NOW = 1,
+  LOWER_OFF_3S  = 2,
+  LOWER_OFF_5S  = 3,
+  LOWER_OFF_8S  = 4
+};
 
 enum {
   ANIM_MODE_OFF     = 0,
@@ -133,119 +150,25 @@ enum {
 #define BEZEL_QUIET_END_SAMPLE   12    // +240 ms end of post-tap quiet tail check (rejects continuous typing)
 #define BEZEL_MIN_COS_ANGLE      0.966 // cos(15 deg): max gravity rotation across ~220 ms event window (v0.1.27: 18 -> 15 deg)
 
-// Smart Raise Light (v0.1.15 Suunto Core Like v0.9.28 port; v0.1.19–0.1.22 tuning):
-// dual-path detection on the 50 Hz accelerometer stream (single arbiter + global cooldown).
-// Path A (primary, standing/sitting/walking): full-vector viewing cone centered at
-//   V_std = (0, -342, -940) (20 deg pitch toward viewer, symmetric in X) on 2-sample FIR vector:
-//   exit/re-arm >= 38/45/52 deg -> enter <= 24/30/36 deg -> drift-bounded hold
-//   (< 10 deg / <= 450 mg shock on 2-sample FIR across 200/160/120 ms, gait & driving tolerant) ->
-//   confirmation window with early-exit (v0.1.26/v0.1.28): min 120 ms if 160 ms EMA disp < 2.0 deg
-//   OR min 200 ms if 480 ms half-means M1,M2 stay inside enter cone with < 3.5 deg drift (gait);
-//   max 360/300/200 ms cap; <= 200 ms rim-bounce grace while > exit cone; exit -> transit veto.
-// Path B (secondary, lying down; disabled in Conservative tier):
-//   relative rotation vs a still-window-refreshed baseline (8 samples, L1 drift <= 40 mg,
-//   outside viewing pose only) that freezes on rotation start, then RTW-style confirmation (v0.1.25):
-//   (1) >= 35/32 deg within 2 s, (2) EMA angle plateau (alpha=0.30, <2.5 deg across 200 ms,
-//   max 900 ms else timeout veto), (2.5) 0.20 s post-plateau gap (>10 deg drift cancels into
-//   fresh attempt), (3) 0.40 s confirm window: every tick must stay >= raise angle & <= 10 deg
-//   from plateau (else cancel, no veto); tremor RMS >= 25 mg skips first 3 samples (60 ms);
-//   any 160 ms dead-still slice (< 10 mg) -> dead-still veto & re-anchor.
-// Deep-sleep pause: while Pebble Health reports HealthActivityRestfulSleep, accel sampling
-//   is fully unsubscribed; restored cleanly on wake.
-// Calls light_enable_interaction() only; NEVER calls light_enable(false).
-#define WRA_AWAY_Z_MIN        -350
-#define WRA_VIEW_Z_MAX        -580
-#define WRA_STD_X                0
-#define WRA_STD_Y             -342   // -sin(20 deg) * 1000: natural pitch toward viewer
-#define WRA_STD_Z             -940   // -cos(20 deg) * 1000: watch face up toward eyes
-#define WRA_SETTLE_DEV         450   // mg L1 shock guard on 2-sample FIR (v0.1.28: 200 -> 450 tolerates vertical footstep bounce)
-#define WRA_MAX_Y_MG             0   // v0.1.33 D1: Path A cone entry & fire re-check require pa_fy <= 0 (39/39 real A triggers y <= -223; kills all y>0 lying wiggle/lower leaks)
-#define WRA_HOLD_DRIFT_COS  0.9848   // cos(10.0 deg): hold angular drift on 2-sample FIR (v0.1.28: 8 -> 10 deg gait sway)
-#define WRA_EMA_ALPHA         0.30   // EMA smoothing for Path A settled-proof & gait mean-pose ring
-#define WRA_CONFIRM_MIN_N        4   // 80 ms minimum confirm window before crisp early-exit (v0.1.31 R4b; 160 ms EMA <2.0 deg unchanged)
-#define WRA_CRISP_WIN            9   // last 9 samples = 160 ms (~150 ms) crisp settled window at 50 Hz
-#define WRA_SETTLED_RING        30   // 30 samples = 600 ms EMA ring (160 ms crisp + overlapping 480 ms stride-canceling means; v0.1.30)
-#define WRA_SETTLED_MAX_X10     20   // < 2.0 deg total displacement relative to 160 ms window start -> crisp settled
-#define WRA_GAIT_CONF_MIN       10   // 200 ms min confirm before gait mean-pose early-exit can fire (v0.1.28)
-#define WRA_GAIT_MEAN_X10       25   // < 2.5 deg angle between overlapping 480 ms means M1[-600..-120] & M2[-480..0] (<21 deg/s; v0.1.30)
-#define WRA_GAIT_HOLD_MIN_N     14   // 280 ms post-entry samples required before gait hold track can promote (v0.1.30)
-#define WRA_GAIT_HOLD_CHUNK_N    5   // 100 ms sub-chunk (5 * 20 ms) for 3-chunk non-monotonic/net-drift check (v0.1.30)
-#define WRA_GAIT_HOLD_NET_X10   75   // < 7.5 deg net angle between 1st and 3rd 100 ms chunks -> gait-stable hold (v0.1.30)
-#define WRA_GAIT_RAD_T2_X10     14   // <= 1.4 deg outward radial increase over 180 ms (<= 7.8 deg/s; v0.1.30 review amendment)
-#define WRA_GAIT_RAD_STRIDE_X10  9   // <= 0.9 deg outward radial increase over 120 ms stride means (<= 7.5 deg/s; v0.1.30)
-#define WRA_HOLD_DIP_GRACE_N    10   // <= 200 ms pure freeze rim-dip grace during hold/gait track (> exit_cos; v0.1.30)
-#define WRA_HOLD_DIP_DECAY_N    20   // 200-400 ms soft settle-decay (-2/tick, clear post_n, require enter_cos) before hard reset (> exit_cos; v0.1.31 C2)
-#define WRA_CONFIRM_GRACE_N     10   // <= 200 ms brief rim-bounce grace during confirm (only while > exit_cos)
-#define WRB_STILL_JERK_MG      150
-#define WRB_REFILL_SAMPLES       8   // 160 ms fast refill outside VIEW_ZONE_B_V2 (v0.1.32 P0b)
-#define WRB_REFILL_SLOW_SAMPLES 100  // 2.0 s flat-chest/bed refill inside VIEW_ZONE_B_V2 (>20 deg from last light)
-#define WRB_REFILL_DRIFT_MG     45   // 2-sample FIR L1 drift tolerance for chest breathing + MEMS noise (v0.1.32)
-#define WRB_CHEST_Z_MAX       -550   // Manifold-1 z ceiling & chest/horizontal anchor cutoff (v0.1.33 D2)
-#define WRB_VIEW_Y_MAX         260   // M1 face-up y ceiling (+260, v0.1.33 D2; keeps HIST#2 y=+244, blocks y>=+426/+513/+520)
-#define WRB_M2_Y_MAX          -600   // M2 supine eye-level: y <= -600 (v0.1.33 D2)
-#define WRB_M2_Z_MAX           550   // M2 z range: -550 (WRB_CHEST_Z_MAX) .. +550
-#define WRB_M2_X_ABS           550   // M2 |x| <= 550
-#define WRB_M2_MIN_ROT_X10     350   // M2 requires >= 35 deg cumulative rotation vs anchor (v0.1.33 D2)
-#define WRB_SIDE_X_MIN        -650   // explicit reject region: side-sleep rest pose x < -650 && z > -550 (v0.1.33 D2)
-#define WRB_VIEW_EXIT_Z       -480   // s_b_viewing hysteresis exit z (prevents HIST#2 secondary deadlock)
-#define WRB_VIEW_EXIT_Y        380   // s_b_viewing hysteresis exit y (prevents HIST#2 secondary deadlock)
-#define WRB_CHEST_RAISE_X10    140   // 14.0 deg contextual chest-baseline threshold (v0.1.33 A1; 18 deg deterministically killed 15.1/17.1/17.2)
-#define WRB_CHEST_ST1_N        100   // 2.0 s Stage-1 window for chest baseline (v0.1.33 D4; was 1.2 s)
-#define WRB_RAISE_WINDOW_N     140   // 2.8 s Stage-1 window for bed/side/hanging baseline (v0.1.33 D4; was 2.0 s)
-#define WRB_RAISE_WINDOW_MS   2800   // 2.8 s legacy reference
-#define WRB_EMA_ALPHA         0.30   // Stage 2: EMA smoothing factor for angle plateau detection
-#define WRB_PLATEAU_SAMPLES     10   // Stage 2: 200 ms plateau window (10 * 20 ms at 50 Hz)
-#define WRB_PLATEAU_MAX_X10     40   // Stage 2: max theta span < 4.0 deg (v0.1.33 D4; RAW#325 hover damping 2.51 deg was killed by 2.5)
-#define WRB_WAIT_TIMEOUT_N      70   // Stage 2: 1400 ms base timeout (v0.1.33 D4; was 900 ms)
-#define WRB_WAIT_EXT_BED_N     180   // Stage 2: 3600 ms progress-OR-converge extension cap (bed/side baseline)
-#define WRB_WAIT_EXT_CHEST_N   160   // Stage 2: 3200 ms progress-OR-converge extension cap (chest baseline)
-#define WRB_TOTAL_CAP_BED_N    180   // Stage 1+2 unified total budget: 3.6 s (v0.1.33 D4)
-#define WRB_TOTAL_CAP_CHEST_N  160   // Stage 1+2 unified total budget: 3.2 s (v0.1.33 D4)
-#define WRB_PROG_STEP_X10       35   // P1 monotonic progress step: +3.5 deg
-#define WRB_PROG_STALL_N        25   // P1 stall grace: 500 ms (v0.1.33 D4; extension = progress OR converge)
-#define WRB_EXT_MIN_DEG_X10    350   // P1 bed-tier extension cumulative rotation floor: >= 35 deg (v0.1.33 D4; was 60)
-#define WRB_RATE_FLOOR_LARGE_X10 24   // >= 2.4 deg / 200 ms (12 deg/s): large raises max_deg >= 45 or end in M2 (v0.1.33 D4/A4).
-                                       // CONFLICT RESOLUTION vs A4's 10 deg/s: 10 deg/s deterministically re-admits the
-                                       // HALF2_side_56d_3.5s half-asleep replay sample (smoothed peak 11.5 deg/s, end pose
-                                       // in M1 manifold) violating the "half-asleep x3 = 0" red line; 12 deg/s > real
-                                       // half-asleep max 11.5 deg/s and true slow raises are >=31.5 deg/s. Tightened, not
-                                       // loosened; reported in notes.
-#define WRB_RATE_FLOOR_SMALL_X10 28   // >= 2.8 deg / 200 ms (14 deg/s): small chest M1 raises (v0.1.33 D4)
-#define WRB_RATE_HIST_N         11   // 200 ms (10 intervals) sliding theta history for peak angular velocity
-#define WRB_POSE_CEIL_LYING_X10 485  // M1 lying end-pose ceiling: KEPT at 48.5 deg (v0.1.32 value).
-                                     // CONFLICT vs build brief D2 (50 deg): 50 deg deterministically re-admits
-                                     // the 15:30:42 bed-drop false light (end pose 49.8 deg) which violates the
-                                     // brief's own "bed/drop 0 false lights" red line; 48.5 keeps max true-raise
-                                     // sample HIST#1=47.1 inside. Reported in notes; resolved conservative.
-#define WRB_POSE_CEIL_HANG_X10  420  // M1 hanging/sitting ceiling: 42.0 deg (when y_b >= 750)
-#define WRB_HANG_Y_MIN         750   // Hanging-arm baseline threshold
-#define WRB_REST_ANCH_K          4   // P5 K=4 most recent fresh resting anchors (v0.1.33 D1)
-#define WRB_REST_VETO_X10      200   // P5 return-to-rest veto radius: <= 20.0 deg (v0.1.33 D1)
-#define WRB_REST_RETURN_GAP_X10 100  // A2 return-leg signature: veto only when apex-end >= 10 deg (v0.1.33 A2)
-#define WRB_DROOP_GAP_X10      100   // A3 fire-time droop guard: end theta >= max_deg - 10 deg required
-#define WRB_M2_VIEW_GUARD_X10  200   // M2 anti-deadlock: never re-anchor within 20 deg of last light
-#define WRB_IDLE_MOVE_X10       40   // D3 dynamic idle move: >= 4.0 deg / 400 ms (10 deg/s) -> Stage 1 (replaces static >=6 deg lock)
-#define WRB_IDLE_STILL_X10      25   // D3 true-stillness: < 2.5 deg / 400 ms allows refill
-#define WRB_POSE_RING_N         40   // 800 ms 50 Hz pose EMA ring (D3 idle-move + A5 settle-verify)
-#define WRB_DELAY_SAMPLES       10   // Stage 2.5: 0.20 s post-plateau settling gap (10 * 20 ms; v0.1.25 RTW)
-#define WRB_DELAY_DRIFT_X10    100   // Stage 2.5/3: cancel if smoothed vector leaves plateau by > 10.0 deg
-#define WRB_CONFIRM_SAMPLES     20   // Stage 3: 0.40 s confirmation window (20 * 20 ms)
-#define WRB_CONFIRM_SKIP         3   // Stage 3: skip first 3 samples (60 ms) in tremor RMS (RTW arrival transient)
-#define WRB_TREMOR_RMS_MG       25   // Stage 3: remaining-sample hand-tremor RMS >= 25 mg (unchanged)
-#define WRB_DEAD_SLICE_SAMPLES   8   // Stage 3: ~150 ms dead-still sub-slice (8 * 20 ms = 160 ms)
-#define WRB_DEAD_RMS_MG         10   // Stage 3: dead-still slice RMS < 10 mg -> veto!
+// Raise to Wake (v0.1.36, pure RTW): the lucaboox/pebble-raise-to-wake rev 15 detector
+// (Path R, rtw_path.c) is the ONLY light-trigger engine; the legacy in-house Path A/B
+// decision code was physically removed. RaiseMode toggles R's viewing boxes:
+//   Stand/Sit  = UPRIGHT_VIEW only;  With Lying = UPRIGHT_VIEW + nighttime LYING_VIEW.
+// ViewAngle maps to the R viewing-box view_y_max (RTW source values).
+// Lower-off = controlled light_enable(false) after RTW LOWERED with configurable delay.
+// Calls light_enable_interaction() to light; lower-off is the ONLY light_enable(false) site.
+#define RTW_RELIGHT_COOLDOWN_MS 3000  // min gap between two raises
 
 static SolData s_data;
 static bool s_weather_live = false;                 // live weather received in this session
 static bool s_invert = false;
 static bool s_show_press = true;
-static bool s_smart_light = true;                   // Smart Raise Light (default ON for new users)
-static int s_raise_sens = 0;                        // 0 Conservative (default), 1 Normal, 2 Aggressive
-static bool s_sleep_pause = true;                   // Deep-sleep pause (default ON)
-static bool s_lower_off = true;                     // v0.1.35 RTW exp: controlled lower-off (default ON)
-static bool s_in_deep_sleep = false;
+static bool s_smart_light = true;                   // Raise to Wake master switch (default ON for new users)
+static int s_raise_mode = RAISE_MODE_WITH_LYING;    // v0.1.36: 0 Stand/Sit, 1 With Lying (fresh default)
+static int s_view_angle = RTW_VIEW_ANGLE_STANDARD;  // v0.1.36: 0 Standard (-530), 1 Lower (-380), 2 Flat (-230)
+static int s_lower_off_delay = LOWER_OFF_NOW;       // v0.1.36: 0 Off, 1 Now (default), 2 3s, 3 5s, 4 8s
+static bool s_quiet_time = false;                   // v0.1.36: Respect Quiet Time (default OFF)
 static bool s_accel_subscribed = false;
-static bool s_health_subscribed = false;
 static int s_anim_mode = ANIM_MODE_LOOKING;         // 0 off, 1 while looking (default)
 static int s_anim_duration_sec = ANIM_DURATION_DEFAULT; // 5, 8 (default), 15, or 0 (until look away)
 static int s_data_refresh = 30;                     // 15, 30 (default), 60 minutes
@@ -266,60 +189,30 @@ static GFont watch_i18n_font(void) {
   return s_font_lat;
 }
 
-static int normalize_raise_sens(int v) {
-  if (v < 0 || v > 2) return 0;
+static int normalize_raise_mode(int v) {
+  return (v == RAISE_MODE_STAND_SIT) ? RAISE_MODE_STAND_SIT : RAISE_MODE_WITH_LYING;
+}
+
+static int normalize_view_angle(int v) {
+  if (v < RTW_VIEW_ANGLE_STANDARD || v > RTW_VIEW_ANGLE_FLAT) return RTW_VIEW_ANGLE_STANDARD;
   return v;
 }
 
-static int wra_settle_samples(void) {
-  // v0.1.22 drift-bounded hold window (anchor + N intervals at 50 Hz):
-  // Conservative 200 ms (11) / Normal 160 ms (~150 ms, 9) / Aggressive 120 ms (7)
-  static const int v[3] = { 11, 9, 7 };
-  return v[s_raise_sens];
+static int normalize_lower_off_delay(int v) {
+  if (v < LOWER_OFF_OFF || v > LOWER_OFF_8S) return LOWER_OFF_NOW;
+  return v;
 }
 
-static int wra_confirm_samples(void) {
-  // v0.1.25 delayed confirmation window after hold (at 50 Hz):
-  // Conservative 360 ms (~350 ms, 18) / Normal 300 ms (15) / Aggressive 200 ms (10)
-  static const int v[3] = { 18, 15, 10 };
-  return v[s_raise_sens];
+static uint32_t lower_off_delay_ms(int mode) {
+  switch (mode) {
+    case LOWER_OFF_3S: return 3000U;
+    case LOWER_OFF_5S: return 5000U;
+    case LOWER_OFF_8S: return 8000U;
+    default:           return 0U;
+  }
 }
 
-static double wra_confirm_cos(void) {
-  // v0.1.25 stay-inside boundary (enter_cone + 5 deg): Conservative 29 / Normal 35 / Aggressive 41 deg
-  static const double v[3] = { 0.8746, 0.8192, 0.7547 };
-  return v[s_raise_sens];
-}
-
-static double wra_enter_cos(void) {
-  // Full-vector Path A enter half-angle: Conservative 24 deg / Normal 30 deg / Aggressive 36 deg
-  static const double v[3] = { 0.9135, 0.8660, 0.8090 };
-  return v[s_raise_sens];
-}
-
-static double wra_exit_cos(void) {
-  // Full-vector Path A exit/re-arm half-angle (+14..16 deg hysteresis): 38 / 45 / 52 deg
-  static const double v[3] = { 0.7880, 0.7071, 0.6157 };
-  return v[s_raise_sens];
-}
-
-static double wrb_raise_cos(void) {
-  // v0.1.25 RTW amendment: raised Normal 24 -> 35 deg (equiv to RTW 600 mg in-bed chord)
-  static const double v[3] = { 0.8192, 0.8192, 0.8480 }; // (B off) / 35 / 32 deg
-  return v[s_raise_sens];
-}
-
-static int wrb_raise_deg_x10(void) {
-  static const int v[3] = { 350, 350, 320 }; // (B off) / 35.0 / 32.0 deg
-  return v[s_raise_sens];
-}
-
-static uint32_t wr_cooldown_ms(void) {
-  static const uint32_t v[3] = { 3000, 3000, 1500 };  // 3s / 3s / 1.5s
-  return v[s_raise_sens];
-}
-
-// ---- v0.1.18 Smart Raise Light diagnostics (+ v0.1.23 trigger/veto vector capture) ----
+// ---- Veto reason codes for local APP_LOG telemetry (v0.1.36: log-only, nothing persisted/sent) ----
 enum {
   DIAG_VETO_NONE         = 0,
   DIAG_VETO_DEAD         = 1,  // Path B Stage 3 160 ms dead-still slice (< 10 mg)
@@ -341,304 +234,20 @@ enum {
   DIAG_VETO_RTW_ROT      = 16, // RTW_BLOCK_ROTATION: insufficient chord rotation in view
   DIAG_VETO_RTW_VIEW     = 17, // RTW_BLOCK_VIEW: left viewing box during confirmation
   DIAG_VETO_RTW_MOTION   = 18, // RTW_BLOCK_MOTION: unsettled during confirmation
-  DIAG_VETO_RTW_GRAVITY  = 19  // RTW_BLOCK_GRAVITY: invalid accel magnitude aborted attempt
+  DIAG_VETO_RTW_GRAVITY  = 19, // RTW_BLOCK_GRAVITY: invalid accel magnitude aborted attempt
+  DIAG_VETO_QUIET_TIME   = 20  // v0.1.36: Respect Quiet Time suppressed trigger (A/B/R)
 };
 
-typedef struct {
-  uint32_t magic;
-  int32_t today_a;        // today's lights via Path A
-  int32_t today_b;        // today's lights via Path B
-  int32_t today_day;      // epoch day of the today counters
-  int32_t sleep_cur;      // lights during the ongoing Health sleep session
-  int32_t sleep_last;     // lights during the last completed sleep session
-  uint32_t pause_start;   // last deep-sleep pause begin (epoch)
-  uint32_t pause_end;     // last deep-sleep pause end (epoch)
-  uint32_t ev_time[8];    // ring, newest at (ev_head-1)
-  uint8_t ev_path[8];     // 0=A, 1=B
-  uint8_t ev_sens[8];     // sensitivity tier at the time
-  uint8_t ev_head;        // next write index
-  uint8_t ev_n;           // valid entries (<=8)
-  uint8_t _pad_v1[2];     // matches v0.1.18..v0.1.22 trailing padding (v1 size = 84 bytes)
-  // v0.1.23 appended vector capture fields (backward-compatible with v1 blob):
-  uint8_t last_trig_valid;  // 0=none, 1=valid
-  uint8_t last_trig_path;   // 0=A, 1=B
-  int16_t last_trig_x;
-  int16_t last_trig_y;
-  int16_t last_trig_z;
-  uint8_t last_veto_reason; // DIAG_VETO_*
-  uint8_t _pad_v2;
-  int16_t last_veto_x;
-  int16_t last_veto_y;
-  int16_t last_veto_z;
-  // v0.1.24 appended max rotation angle for last Path B veto (v2 size = 100 bytes):
-  uint8_t last_veto_deg;    // integer degrees 0..180 (Path B only; 0 for Path A / migrated)
-  uint8_t _pad_v3[3];
-  // v0.1.25 appended path for generalized A/B veto (v3 size = 104 bytes):
-  uint8_t last_veto_path;   // 0=A, 1=B (old v2/v3 vetoes migrate to 1=B)
-  uint8_t _pad_v4[3];
-  // v0.1.26 appended epoch timestamp for last veto (v4 size = 108 bytes, total = 112 bytes):
-  uint32_t last_veto_time;  // epoch seconds (0 = none / migrated from <=v0.1.25)
-} DiagState;
 
-#define DIAG_V1_SIZE offsetof(DiagState, last_trig_valid)
-#define DIAG_V2_SIZE offsetof(DiagState, last_veto_deg)
-#define DIAG_V3_SIZE offsetof(DiagState, last_veto_path)
-#define DIAG_V4_SIZE offsetof(DiagState, last_veto_time)
+// ---- Diagnostics: REMOVED for the v0.1.36 store release ----
+// v0.1.27..v0.1.35 private test-mode upload machinery (endpoint, token, queue,
+// raw-accel capture) AND the v0.1.18 local diagnostics page/counters were PHYSICALLY
+// REMOVED: no network egress, no endpoint/token, no diagnostic UI in the package.
+// What remains is plain APP_LOG lines (visible only via `pebble logs`).
 
-static DiagState s_diag;
-static bool s_diag_in_sleep = false;
-
-// ---- v0.1.27 private diagnostic test-mode real-time upload (NEVER ship to store) ----
-enum {
-  DIAG_UP_TRIGGER    = 0,
-  DIAG_UP_VETO       = 1,
-  DIAG_UP_TAP_OK     = 2,
-  DIAG_UP_TAP_REJECT = 3,
-  DIAG_UP_REFILL     = 4,  // v0.1.32 telemetry: Path B resting anchor refill
-  DIAG_UP_LOWER_OFF  = 5   // v0.1.35 RTW exp: controlled lower-off (light_enable(false))
-};
-
-enum {
-  DIAG_TAP_REJ_WAVEFORM       = 1,
-  DIAG_TAP_REJ_GUARDRAIL      = 2,
-  DIAG_TAP_REJ_POSE           = 3,
-  DIAG_TAP_REJ_GUARDRAIL_LONG = 4,  // v0.1.29: 1 s pre-onset cumulative rotation > 38 deg
-  DIAG_TAP_REJ_GUARDRAIL_POST = 5   // v0.1.29: +100..+300 ms post-tap settling drift > 8 deg
-};
-
-typedef struct {
-  uint32_t ts;
-  uint8_t kind;   // DIAG_UP_*
-  uint8_t path;   // 0=A, 1=B (trigger/veto)
-  uint8_t arg;    // tier (trigger) / DIAG_VETO_* (veto) / DIAG_TAP_REJ_* (tap_reject)
-  uint8_t deg;    // max rotation angle (veto / tap guardrail)
-  int16_t x, y, z;
-  // v0.1.30 Tier-1 Path A trigger telemetry (has_pa=1 only for Path A triggers)
-  uint8_t has_pa;
-  uint16_t pa_ems;
-  uint8_t pa_re_drift;
-  uint8_t pa_re_adev;
-  uint8_t pa_re_both;
-  uint8_t pa_hold_dip;
-  uint8_t pa_gait_hold;
-  uint8_t pa_early;
-  uint8_t pa_conf;
-  // v0.1.32 Path B anchor telemetry (has_pb=1 on Path B trigger/veto/refill)
-  uint8_t has_pb;
-  uint8_t pb_valid;
-  int16_t pb_bx, pb_by, pb_bz;
-  // v0.1.33 D5: Path B extended telemetry
-  uint8_t pb_rate;        // peak 200 ms angular rate (deg/s equivalent, x10)
-  uint8_t pb_sp200;       // min 200 ms theta span seen in stage 2 (x10)
-  uint8_t pb_rest_n;      // rest anchor ring fill count
-  uint8_t pb_near_d10;    // nearest rest-anchor distance (x10 deg, capped 180)
-  uint8_t pb_ring_age[WRB_REST_ANCH_K];
-  int16_t pb_ring_x[WRB_REST_ANCH_K];
-  int16_t pb_ring_y[WRB_REST_ANCH_K];
-  int16_t pb_ring_z[WRB_REST_ANCH_K];
-  // v0.1.35 Path R (RTW rev 15) telemetry & lower_off age
-  uint8_t has_pr;
-  uint8_t pr_box;         // RtwBoxId (0=none, 1=upright, 2=lying)
-  uint16_t pr_rot_mg;     // chord distance from resting reference (mg)
-  uint16_t pr_box_dist;   // distance to active viewing box (mg)
-  uint16_t pr_v2r_ms;     // view_to_raise_ms (trigger) or owned age_ms (lower_off)
-  int16_t pr_rx, pr_ry, pr_rz;
-} DiagUpItem;
-
-typedef struct {
-  uint8_t valid;
-  uint8_t box;
-  uint16_t rot_mg;
-  uint16_t box_dist;
-  uint16_t v2r_ms;
-  int16_t rx, ry, rz;
-} PathRDiagSnap;
-
-typedef struct {
-  uint8_t valid;
-  uint8_t b_valid;
-  int16_t bx, by, bz;
-  // v0.1.33 D5 extended snapshot fields
-  uint8_t rate;
-  uint8_t sp200;
-  uint8_t rest_n;
-  uint8_t near_d10;
-  uint8_t ring_age[WRB_REST_ANCH_K];
-  int16_t ring_x[WRB_REST_ANCH_K];
-  int16_t ring_y[WRB_REST_ANCH_K];
-  int16_t ring_z[WRB_REST_ANCH_K];
-} PathBDiagSnap;
-
-typedef struct {
-  uint8_t valid;
-  uint16_t ems;
-  uint8_t re_drift;
-  uint8_t re_adev;
-  uint8_t re_both;
-  uint8_t hold_dip;
-  uint8_t gait_hold;
-  uint8_t early;
-  uint8_t conf;
-} PathADiagSnap;
-
-#define DIAG_UP_Q_CAP         16
-#define DIAG_UP_COALESCE_MS  500
-#define DIAG_UP_RETRY_MS    2000
-#define DIAG_UP_MAX_RETRIES    3
-
-// v0.1.30 Tier-2 raw accel ring (2.5 s @ 50 Hz, int8 @ 16 mg/LSB, test mode only)
-#define DIAG_RAW_LEN         125
-#define DIAG_RAW_PRE_N        50
-#define DIAG_RAW_POST_N       75
-#define DIAG_RAW_SCALE_MG     16
-#define DIAG_RAW_B64_LEN     500
-#define DIAG_RAW_CHUNKS        3
-#define DIAG_RAW_COOLDOWN_S    3
-
-static bool s_diag_upload = false;
-static uint32_t s_diag_session = 0;
-static DiagUpItem s_up_q[DIAG_UP_Q_CAP];
-static int s_up_head = 0;
-static int s_up_count = 0;
-static int s_up_inflight = 0;
-static int s_up_retries = 0;
 static bool s_outbox_busy = false;
-static bool s_diag_reply_pending = false;
-static AppTimer *s_up_timer = NULL;
-static PathADiagSnap s_pa_trig_snap;
-static PathBDiagSnap s_pb_diag_snap;
-static PathRDiagSnap s_pr_diag_snap;
 
-static int8_t s_raw_ring[DIAG_RAW_LEN * 3];
-static int s_raw_ridx = 0;
-static int s_raw_rn = 0;
-static int s_raw_cap_rem = 0;
-static uint32_t s_raw_cap_ts = 0;
-static uint32_t s_raw_last_cap_ts = 0;
-static uint16_t s_raw_seq = 0;
-static char s_raw_b64[DIAG_RAW_B64_LEN + 1];
-static uint8_t s_raw_tx_idx = 0;
-static bool s_raw_tx_active = false;
-static bool s_raw_inflight = false;
-
-static void send_diag(void);
-static void diag_upload_flush(void);
-
-static void diag_raw_reset(void) {
-  s_raw_ridx = 0;
-  s_raw_rn = 0;
-  s_raw_cap_rem = 0;
-  s_raw_cap_ts = 0;
-  s_raw_last_cap_ts = 0;
-  s_raw_tx_idx = 0;
-  s_raw_tx_active = false;
-  s_raw_inflight = false;
-}
-
-static int8_t diag_raw_q8(int16_t v) {
-  int q = (v >= 0) ? ((int)v + (DIAG_RAW_SCALE_MG / 2)) / DIAG_RAW_SCALE_MG
-                   : ((int)v - (DIAG_RAW_SCALE_MG / 2)) / DIAG_RAW_SCALE_MG;
-  if (q > 127) q = 127;
-  if (q < -127) q = -127;
-  return (int8_t)q;
-}
-
-static void diag_b64_encode(const uint8_t *in, int len, char *out) {
-  static const char T[65] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  int o = 0;
-  for (int i = 0; i < len; i += 3) {
-    uint32_t b0 = in[i];
-    uint32_t b1 = (i + 1 < len) ? in[i + 1] : 0;
-    uint32_t b2 = (i + 2 < len) ? in[i + 2] : 0;
-    uint32_t v = (b0 << 16) | (b1 << 8) | b2;
-    out[o++] = T[(v >> 18) & 63];
-    out[o++] = T[(v >> 12) & 63];
-    out[o++] = (i + 1 < len) ? T[(v >> 6) & 63] : '=';
-    out[o++] = (i + 2 < len) ? T[v & 63] : '=';
-  }
-  out[o] = '\0';
-}
-
-static void diag_up_schedule(uint32_t delay_ms);
-
-static void diag_raw_push(int16_t x, int16_t y, int16_t z) {
-  if (!s_diag_upload) return;
-  int off = s_raw_ridx * 3;
-  s_raw_ring[off]     = diag_raw_q8(x);
-  s_raw_ring[off + 1] = diag_raw_q8(y);
-  s_raw_ring[off + 2] = diag_raw_q8(z);
-  s_raw_ridx = (s_raw_ridx + 1) % DIAG_RAW_LEN;
-  if (s_raw_rn < DIAG_RAW_LEN) s_raw_rn++;
-  if (s_raw_cap_rem > 0) {
-    s_raw_cap_rem--;
-    if (s_raw_cap_rem == 0 && !s_raw_tx_active) {
-      uint8_t ordered[DIAG_RAW_LEN * 3];
-      memset(ordered, 0, sizeof(ordered));
-      int pad = DIAG_RAW_LEN - s_raw_rn;
-      int start = (s_raw_ridx - s_raw_rn + DIAG_RAW_LEN) % DIAG_RAW_LEN;
-      for (int k = 0; k < s_raw_rn; k++) {
-        int src = ((start + k) % DIAG_RAW_LEN) * 3;
-        int dst = (pad + k) * 3;
-        ordered[dst]     = (uint8_t)s_raw_ring[src];
-        ordered[dst + 1] = (uint8_t)s_raw_ring[src + 1];
-        ordered[dst + 2] = (uint8_t)s_raw_ring[src + 2];
-      }
-      diag_b64_encode(ordered, DIAG_RAW_LEN * 3, s_raw_b64);
-      s_raw_seq++;
-      s_raw_tx_idx = 0;
-      s_raw_tx_active = true;
-      s_raw_inflight = false;
-      APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_DIAG raw_ready seq=%u ts=%lu n=%d",
-              (unsigned)s_raw_seq, (unsigned long)s_raw_cap_ts, s_raw_rn);
-      diag_up_schedule(100);
-    }
-  }
-}
-
-static void diag_raw_trigger_capture(void) {
-  if (!s_diag_upload) return;
-  if (s_raw_cap_rem > 0 || s_raw_tx_active) return;
-  uint32_t now = (uint32_t)time(NULL);
-  if (s_raw_last_cap_ts != 0 && now >= s_raw_last_cap_ts &&
-      (now - s_raw_last_cap_ts) < DIAG_RAW_COOLDOWN_S) {
-    return;
-  }
-  s_raw_cap_rem = DIAG_RAW_POST_N;
-  s_raw_cap_ts = now;
-  s_raw_last_cap_ts = now;
-}
-
-static void diag_up_cancel_timer(void) {
-  if (s_up_timer) {
-    app_timer_cancel(s_up_timer);
-    s_up_timer = NULL;
-  }
-}
-
-static void diag_up_timer_cb(void *ctx) {
-  (void)ctx;
-  s_up_timer = NULL;
-  diag_upload_flush();
-}
-
-static void diag_up_schedule(uint32_t delay_ms) {
-  if (!s_diag_upload || (s_up_count <= 0 && !s_raw_tx_active)) return;
-  if (s_up_timer) return;
-  s_up_timer = app_timer_register(delay_ms, diag_up_timer_cb, NULL);
-}
-
-static char diag_path_char(uint8_t path) {
-  if (path == 0) return 'A';
-  if (path == 1) return 'B';
-  return 'R';
-}
-
-static char rtw_box_char(uint8_t box_id) {
-  if (box_id == RTW_BOX_UPRIGHT) return 'U';
-  if (box_id == RTW_BOX_LYING) return 'L';
-  return 'N';
-}
-
+// Local-log helper (R veto reasons; also renders historical persisted vetoes)
 static const char *diag_veto_reason_str(uint8_t reason) {
   switch (reason) {
     case DIAG_VETO_DEAD:         return "deadstill";
@@ -660,488 +269,19 @@ static const char *diag_veto_reason_str(uint8_t reason) {
     case DIAG_VETO_RTW_VIEW:     return "rtw_outside_view";
     case DIAG_VETO_RTW_MOTION:   return "rtw_unsettled";
     case DIAG_VETO_RTW_GRAVITY:  return "rtw_gravity";
+    case DIAG_VETO_QUIET_TIME:   return "quiet_time";
     default:                     return "unknown";
-  }
-}
-
-static const char *diag_tap_rej_str(uint8_t reason) {
-  switch (reason) {
-    case DIAG_TAP_REJ_WAVEFORM:       return "waveform";
-    case DIAG_TAP_REJ_GUARDRAIL:      return "guardrail";
-    case DIAG_TAP_REJ_POSE:           return "pose";
-    case DIAG_TAP_REJ_GUARDRAIL_LONG: return "guardrail_long";
-    case DIAG_TAP_REJ_GUARDRAIL_POST: return "guardrail_post";
-    default:                          return "unknown";
-  }
-}
-
-static void diag_upload_enqueue(uint8_t kind, uint8_t path, uint8_t arg,
-                                uint8_t deg, int16_t x, int16_t y, int16_t z) {
-  if (!s_diag_upload) return;
-  if (s_up_count >= DIAG_UP_Q_CAP) {
-    // Drop oldest (unless currently in-flight; if head is in-flight, drop just after in-flight)
-    if (s_up_inflight == 0) {
-      s_up_head = (s_up_head + 1) % DIAG_UP_Q_CAP;
-      s_up_count--;
-    } else {
-      return;
-    }
-  }
-  int tail = (s_up_head + s_up_count) % DIAG_UP_Q_CAP;
-  s_up_q[tail].ts = (uint32_t)time(NULL);
-  s_up_q[tail].kind = kind;
-  s_up_q[tail].path = path;
-  s_up_q[tail].arg = arg;
-  s_up_q[tail].deg = deg;
-  s_up_q[tail].x = x;
-  s_up_q[tail].y = y;
-  s_up_q[tail].z = z;
-  if (kind == DIAG_UP_TRIGGER && path == 0 && s_pa_trig_snap.valid) {
-    s_up_q[tail].has_pa = 1;
-    s_up_q[tail].pa_ems = s_pa_trig_snap.ems;
-    s_up_q[tail].pa_re_drift = s_pa_trig_snap.re_drift;
-    s_up_q[tail].pa_re_adev = s_pa_trig_snap.re_adev;
-    s_up_q[tail].pa_re_both = s_pa_trig_snap.re_both;
-    s_up_q[tail].pa_hold_dip = s_pa_trig_snap.hold_dip;
-    s_up_q[tail].pa_gait_hold = s_pa_trig_snap.gait_hold;
-    s_up_q[tail].pa_early = s_pa_trig_snap.early;
-    s_up_q[tail].pa_conf = s_pa_trig_snap.conf;
-    s_pa_trig_snap.valid = 0;
-  } else {
-    s_up_q[tail].has_pa = 0;
-  }
-  if ((kind == DIAG_UP_REFILL || ((kind == DIAG_UP_TRIGGER || kind == DIAG_UP_VETO) && path == 1)) &&
-      s_pb_diag_snap.valid) {
-    s_up_q[tail].has_pb = 1;
-    s_up_q[tail].pb_valid = s_pb_diag_snap.b_valid;
-    s_up_q[tail].pb_bx = s_pb_diag_snap.bx;
-    s_up_q[tail].pb_by = s_pb_diag_snap.by;
-    s_up_q[tail].pb_bz = s_pb_diag_snap.bz;
-    s_up_q[tail].pb_rate = s_pb_diag_snap.rate;
-    s_up_q[tail].pb_sp200 = s_pb_diag_snap.sp200;
-    s_up_q[tail].pb_rest_n = s_pb_diag_snap.rest_n;
-    s_up_q[tail].pb_near_d10 = s_pb_diag_snap.near_d10;
-    for (int k = 0; k < WRB_REST_ANCH_K; k++) {
-      s_up_q[tail].pb_ring_x[k] = s_pb_diag_snap.ring_x[k];
-      s_up_q[tail].pb_ring_y[k] = s_pb_diag_snap.ring_y[k];
-      s_up_q[tail].pb_ring_z[k] = s_pb_diag_snap.ring_z[k];
-      s_up_q[tail].pb_ring_age[k] = s_pb_diag_snap.ring_age[k];
-    }
-  } else {
-    s_up_q[tail].has_pb = 0;
-  }
-  if ((kind == DIAG_UP_LOWER_OFF || ((kind == DIAG_UP_TRIGGER || kind == DIAG_UP_VETO) && path == 2)) &&
-      s_pr_diag_snap.valid) {
-    s_up_q[tail].has_pr = 1;
-    s_up_q[tail].pr_box = s_pr_diag_snap.box;
-    s_up_q[tail].pr_rot_mg = s_pr_diag_snap.rot_mg;
-    s_up_q[tail].pr_box_dist = s_pr_diag_snap.box_dist;
-    s_up_q[tail].pr_v2r_ms = s_pr_diag_snap.v2r_ms;
-    s_up_q[tail].pr_rx = s_pr_diag_snap.rx;
-    s_up_q[tail].pr_ry = s_pr_diag_snap.ry;
-    s_up_q[tail].pr_rz = s_pr_diag_snap.rz;
-    s_pr_diag_snap.valid = 0;
-  } else {
-    s_up_q[tail].has_pr = 0;
-  }
-  s_up_count++;
-  s_up_retries = 0;
-  diag_up_schedule(DIAG_UP_COALESCE_MS);
-}
-
-static void diag_upload_flush(void) {
-  if (!s_diag_upload || (s_up_count <= 0 && !s_raw_tx_active)) return;
-  if (s_outbox_busy) {
-    diag_up_schedule(DIAG_UP_COALESCE_MS);
-    return;
-  }
-  if (s_up_count <= 0 && s_raw_tx_active) {
-    static const int c_off[DIAG_RAW_CHUNKS] = { 0, 172, 344 };
-    static const int c_len[DIAG_RAW_CHUNKS] = { 172, 172, 156 };
-    if (s_raw_tx_idx >= DIAG_RAW_CHUNKS) {
-      s_raw_tx_active = false;
-      return;
-    }
-    char buf[240];
-    int idx = (int)s_raw_tx_idx;
-    int off = snprintf(buf, sizeof(buf), "%lu|W,%lu,%u,%d,%d,",
-                       (unsigned long)s_diag_session, (unsigned long)s_raw_cap_ts,
-                       (unsigned)s_raw_seq, idx, DIAG_RAW_CHUNKS);
-    int slen = c_len[idx];
-    if (off > 0 && off + slen + 2 < (int)sizeof(buf)) {
-      memcpy(buf + off, s_raw_b64 + c_off[idx], (size_t)slen);
-      off += slen;
-      buf[off++] = ';';
-      buf[off] = '\0';
-    } else {
-      s_raw_tx_active = false;
-      return;
-    }
-    DictionaryIterator *iter;
-    AppMessageResult r = app_message_outbox_begin(&iter);
-    if (r != APP_MSG_OK) {
-      if (s_up_retries < DIAG_UP_MAX_RETRIES) {
-        s_up_retries++;
-        diag_up_schedule(DIAG_UP_RETRY_MS);
-      } else {
-        s_raw_tx_active = false;
-      }
-      return;
-    }
-    dict_write_cstring(iter, MESSAGE_KEY_DiagEvent, buf);
-    s_outbox_busy = true;
-    s_raw_inflight = true;
-    r = app_message_outbox_send();
-    if (r != APP_MSG_OK) {
-      s_outbox_busy = false;
-      s_raw_inflight = false;
-      if (s_up_retries < DIAG_UP_MAX_RETRIES) {
-        s_up_retries++;
-        diag_up_schedule(DIAG_UP_RETRY_MS);
-      } else {
-        s_raw_tx_active = false;
-      }
-    } else {
-      APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_DIAG raw_tx seq=%u chunk=%d/%d len=%d",
-              (unsigned)s_raw_seq, idx + 1, DIAG_RAW_CHUNKS, off);
-    }
-    return;
-  }
-  char buf[280];
-  int off = snprintf(buf, sizeof(buf), "%lu|", (unsigned long)s_diag_session);
-  int sent_n = 0;
-  for (int i = 0; i < s_up_count; i++) {
-    const DiagUpItem *it = &s_up_q[(s_up_head + i) % DIAG_UP_Q_CAP];
-    char rec[160];
-    int rlen = 0;
-    if (it->kind == DIAG_UP_TRIGGER) {
-      if (it->path == 0 && it->has_pa) {
-        rlen = snprintf(rec, sizeof(rec), "T,%lu,A,%d,%d,%d,%d,%u,%u,%u,%u,%u,%u,%u,%u;",
-                        (unsigned long)it->ts, (int)it->arg,
-                        (int)it->x, (int)it->y, (int)it->z,
-                        (unsigned)it->pa_ems, (unsigned)it->pa_re_drift,
-                        (unsigned)it->pa_re_adev, (unsigned)it->pa_re_both,
-                        (unsigned)it->pa_hold_dip, (unsigned)it->pa_gait_hold,
-                        (unsigned)it->pa_early, (unsigned)it->pa_conf);
-      } else if (it->path == 1 && it->has_pb) {
-        rlen = snprintf(rec, sizeof(rec), "T,%lu,B,%d,%d,%d,%d,%u,%d,%d,%d,%u,%u,%u,%u;",
-                        (unsigned long)it->ts, (int)it->arg,
-                        (int)it->x, (int)it->y, (int)it->z,
-                        (unsigned)it->pb_valid,
-                        (int)it->pb_bx, (int)it->pb_by, (int)it->pb_bz,
-                        (unsigned)it->pb_rate, (unsigned)it->pb_sp200,
-                        (unsigned)it->pb_rest_n, (unsigned)it->pb_near_d10);
-      } else if (it->path == 2 && it->has_pr) {
-        rlen = snprintf(rec, sizeof(rec), "T,%lu,R,%d,%d,%d,%d,%c,%u,%u,%u,%d,%d,%d;",
-                        (unsigned long)it->ts, (int)it->arg,
-                        (int)it->x, (int)it->y, (int)it->z,
-                        rtw_box_char(it->pr_box),
-                        (unsigned)it->pr_rot_mg, (unsigned)it->pr_box_dist,
-                        (unsigned)it->pr_v2r_ms,
-                        (int)it->pr_rx, (int)it->pr_ry, (int)it->pr_rz);
-      } else {
-        rlen = snprintf(rec, sizeof(rec), "T,%lu,%c,%d,%d,%d,%d;",
-                        (unsigned long)it->ts, diag_path_char(it->path),
-                        (int)it->arg, (int)it->x, (int)it->y, (int)it->z);
-      }
-    } else if (it->kind == DIAG_UP_VETO) {
-      if (it->path == 1 && it->has_pb) {
-        rlen = snprintf(rec, sizeof(rec), "V,%lu,B,%s,%d,%d,%d,%d,%u,%d,%d,%d,%u,%u,%u,%u;",
-                        (unsigned long)it->ts, diag_veto_reason_str(it->arg),
-                        (int)it->deg, (int)it->x, (int)it->y, (int)it->z,
-                        (unsigned)it->pb_valid,
-                        (int)it->pb_bx, (int)it->pb_by, (int)it->pb_bz,
-                        (unsigned)it->pb_rate, (unsigned)it->pb_sp200,
-                        (unsigned)it->pb_rest_n, (unsigned)it->pb_near_d10);
-      } else if (it->path == 2 && it->has_pr) {
-        rlen = snprintf(rec, sizeof(rec), "V,%lu,R,%s,%d,%d,%d,%d,%c,%u,%u,%d,%d,%d;",
-                        (unsigned long)it->ts, diag_veto_reason_str(it->arg),
-                        (int)it->deg, (int)it->x, (int)it->y, (int)it->z,
-                        rtw_box_char(it->pr_box),
-                        (unsigned)it->pr_rot_mg, (unsigned)it->pr_box_dist,
-                        (int)it->pr_rx, (int)it->pr_ry, (int)it->pr_rz);
-      } else {
-        rlen = snprintf(rec, sizeof(rec), "V,%lu,%c,%s,%d,%d,%d,%d;",
-                        (unsigned long)it->ts, diag_path_char(it->path),
-                        diag_veto_reason_str(it->arg), (int)it->deg,
-                        (int)it->x, (int)it->y, (int)it->z);
-      }
-    } else if (it->kind == DIAG_UP_LOWER_OFF) {
-      rlen = snprintf(rec, sizeof(rec), "L,%lu,%c,%u,%d,%d,%d;",
-                      (unsigned long)it->ts, diag_path_char(it->path),
-                      (unsigned)(it->has_pr ? it->pr_v2r_ms : 0U),
-                      (int)it->x, (int)it->y, (int)it->z);
-    } else if (it->kind == DIAG_UP_REFILL) {
-      // v0.1.33 D5: refill records carry the whole rest-anchor ring (vector + age seconds)
-      rlen = snprintf(rec, sizeof(rec), "F,%lu,%u,%d,%d,%d,%u",
-                      (unsigned long)it->ts, (unsigned)it->pb_valid,
-                      (int)it->x, (int)it->y, (int)it->z,
-                      (unsigned)(it->has_pb ? it->pb_rest_n : 0));
-      if (it->has_pb) {
-        for (int k = 0; k < it->pb_rest_n && k < WRB_REST_ANCH_K; k++) {
-          rlen += snprintf(rec + rlen, sizeof(rec) - (size_t)rlen, ",%d,%d,%d,%u",
-                           (int)it->pb_ring_x[k], (int)it->pb_ring_y[k],
-                           (int)it->pb_ring_z[k], (unsigned)it->pb_ring_age[k]);
-        }
-      }
-      rlen += snprintf(rec + rlen, sizeof(rec) - (size_t)rlen, ";");
-    } else if (it->kind == DIAG_UP_TAP_OK) {
-      rlen = snprintf(rec, sizeof(rec), "K,%lu;", (unsigned long)it->ts);
-    } else if (it->deg > 0) {
-      rlen = snprintf(rec, sizeof(rec), "R,%lu,%s,%d;",
-                      (unsigned long)it->ts, diag_tap_rej_str(it->arg), (int)it->deg);
-    } else {
-      rlen = snprintf(rec, sizeof(rec), "R,%lu,%s;",
-                      (unsigned long)it->ts, diag_tap_rej_str(it->arg));
-    }
-    if (rlen <= 0 || off + rlen >= (int)sizeof(buf) - 1) {
-      break;
-    }
-    memcpy(buf + off, rec, (size_t)rlen);
-    off += rlen;
-    buf[off] = '\0';
-    sent_n++;
-  }
-  if (sent_n <= 0) return;
-
-  DictionaryIterator *iter;
-  AppMessageResult r = app_message_outbox_begin(&iter);
-  if (r != APP_MSG_OK) {
-    if (s_up_retries < DIAG_UP_MAX_RETRIES) {
-      s_up_retries++;
-      diag_up_schedule(DIAG_UP_RETRY_MS);
-    }
-    return;
-  }
-  dict_write_cstring(iter, MESSAGE_KEY_DiagEvent, buf);
-  s_outbox_busy = true;
-  s_up_inflight = sent_n;
-  r = app_message_outbox_send();
-  if (r != APP_MSG_OK) {
-    s_outbox_busy = false;
-    s_up_inflight = 0;
-    if (s_up_retries < DIAG_UP_MAX_RETRIES) {
-      s_up_retries++;
-      diag_up_schedule(DIAG_UP_RETRY_MS);
-    }
-  } else {
-    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_DIAG upload_tx n=%d len=%d sess=%lu",
-            sent_n, off, (unsigned long)s_diag_session);
   }
 }
 
 static void out_sent(DictionaryIterator *iter, void *ctx) {
   (void)iter; (void)ctx;
   s_outbox_busy = false;
-  if (s_raw_inflight) {
-    s_raw_inflight = false;
-    s_up_retries = 0;
-    s_raw_tx_idx++;
-    if (s_raw_tx_idx >= DIAG_RAW_CHUNKS) {
-      s_raw_tx_active = false;
-    }
-  } else if (s_up_inflight > 0) {
-    s_up_head = (s_up_head + s_up_inflight) % DIAG_UP_Q_CAP;
-    s_up_count -= s_up_inflight;
-    if (s_up_count < 0) s_up_count = 0;
-    s_up_inflight = 0;
-    s_up_retries = 0;
-  }
-  if (s_diag_reply_pending) {
-    s_diag_reply_pending = false;
-    send_diag();
-    return;
-  }
-  if (s_diag_upload && (s_up_count > 0 || s_raw_tx_active)) {
-    diag_up_schedule(100);
-  }
 }
 
 static void out_failed(DictionaryIterator *iter, AppMessageResult reason, void *ctx) {
   (void)iter; (void)reason; (void)ctx;
   s_outbox_busy = false;
-  if (s_raw_inflight) {
-    s_raw_inflight = false;
-    if (s_diag_upload && s_raw_tx_active && s_up_retries < DIAG_UP_MAX_RETRIES) {
-      s_up_retries++;
-      diag_up_schedule(DIAG_UP_RETRY_MS);
-    } else {
-      s_raw_tx_active = false;
-    }
-  } else if (s_up_inflight > 0) {
-    s_up_inflight = 0;
-    if (s_diag_upload && s_up_count > 0 && s_up_retries < DIAG_UP_MAX_RETRIES) {
-      s_up_retries++;
-      diag_up_schedule(DIAG_UP_RETRY_MS);
-    }
-  }
-  if (s_diag_reply_pending) {
-    s_diag_reply_pending = false;
-    send_diag();
-  }
-}
-
-static void diag_save(void) {
-  persist_write_data(PERSIST_DIAG, &s_diag, sizeof(s_diag));
-}
-
-static void diag_clear(void) {
-  memset(&s_diag, 0, sizeof(s_diag));
-  s_diag.magic = DIAG_MAGIC;
-  diag_save();
-  APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_DIAG clear");
-}
-
-static void diag_load(void) {
-  memset(&s_diag, 0, sizeof(s_diag));
-  int n = persist_read_data(PERSIST_DIAG, &s_diag, sizeof(s_diag));
-  if (n == (int)sizeof(s_diag) && s_diag.magic == DIAG_MAGIC) {
-    return;
-  }
-  if (n >= (int)DIAG_V4_SIZE && n < (int)sizeof(s_diag) && s_diag.magic == DIAG_MAGIC) {
-    // Seamless upgrade from v0.1.25 blob: preserve all fields, timestamp=0 (unrecorded)
-    s_diag.last_veto_time = 0;
-    diag_save();
-    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_DIAG migrated_v4 bytes=%d->%d", n, (int)sizeof(s_diag));
-    return;
-  }
-  if (n >= (int)DIAG_V3_SIZE && n < (int)DIAG_V4_SIZE && s_diag.magic == DIAG_MAGIC) {
-    // Seamless upgrade from v0.1.24 blob: all prior vetoes were Path B
-    s_diag.last_veto_path = (s_diag.last_veto_reason != DIAG_VETO_NONE) ? 1 : 0;
-    s_diag.last_veto_time = 0;
-    diag_save();
-    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_DIAG migrated_v3 bytes=%d->%d", n, (int)sizeof(s_diag));
-    return;
-  }
-  if (n >= (int)DIAG_V2_SIZE && n < (int)DIAG_V3_SIZE && s_diag.magic == DIAG_MAGIC) {
-    // Seamless upgrade from v0.1.23 blob: preserve counters, ring, and v2 vectors (prior vetoes = Path B)
-    s_diag.last_veto_deg = 0;
-    s_diag.last_veto_path = (s_diag.last_veto_reason != DIAG_VETO_NONE) ? 1 : 0;
-    diag_save();
-    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_DIAG migrated_v2 bytes=%d->%d", n, (int)sizeof(s_diag));
-    return;
-  }
-  if (n >= (int)DIAG_V1_SIZE && n < (int)DIAG_V2_SIZE && s_diag.magic == DIAG_MAGIC) {
-    // Seamless upgrade from v0.1.18..v0.1.22 blob: preserve all existing counters/ring
-    s_diag.last_trig_valid = 0;
-    s_diag.last_trig_path = 0;
-    s_diag.last_trig_x = 0; s_diag.last_trig_y = 0; s_diag.last_trig_z = 0;
-    s_diag.last_veto_reason = DIAG_VETO_NONE;
-    s_diag.last_veto_x = 0; s_diag.last_veto_y = 0; s_diag.last_veto_z = 0;
-    s_diag.last_veto_deg = 0;
-    s_diag.last_veto_path = 0;
-    diag_save();
-    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_DIAG migrated_v1 bytes=%d->%d", n, (int)sizeof(s_diag));
-    return;
-  }
-  memset(&s_diag, 0, sizeof(s_diag));
-  s_diag.magic = DIAG_MAGIC;
-}
-
-// Called ONLY where light_enable_interaction() actually fires. path: 0=A, 1=B.
-static void diag_record_light(int path, int16_t x, int16_t y, int16_t z) {
-  time_t now = time(NULL);
-  int32_t day = (int32_t)(now / 86400);
-  if (day != s_diag.today_day) {
-    s_diag.today_day = day;
-    s_diag.today_a = 0;
-    s_diag.today_b = 0;
-  }
-  if (path == 0) s_diag.today_a++; else s_diag.today_b++;
-  if (s_diag_in_sleep) s_diag.sleep_cur++;
-  int i = s_diag.ev_head;
-  s_diag.ev_time[i] = (uint32_t)now;
-  s_diag.ev_path[i] = (uint8_t)path;
-  s_diag.ev_sens[i] = (uint8_t)s_raise_sens;
-  s_diag.ev_head = (uint8_t)((i + 1) % 8);
-  if (s_diag.ev_n < 8) s_diag.ev_n++;
-  s_diag.last_trig_valid = 1;
-  s_diag.last_trig_path = (uint8_t)path;
-  s_diag.last_trig_x = x;
-  s_diag.last_trig_y = y;
-  s_diag.last_trig_z = z;
-  diag_save();
-  diag_upload_enqueue(DIAG_UP_TRIGGER, (uint8_t)path, (uint8_t)s_raise_sens, 0, x, y, z);
-}
-
-static void diag_record_veto(uint8_t path, uint8_t reason,
-                             int16_t x, int16_t y, int16_t z, int max_deg) {
-  if (max_deg < 0) max_deg = 0;
-  if (max_deg > 180) max_deg = 180;
-  s_diag.last_veto_path = path;
-  s_diag.last_veto_reason = reason;
-  s_diag.last_veto_x = x;
-  s_diag.last_veto_y = y;
-  s_diag.last_veto_z = z;
-  s_diag.last_veto_deg = (uint8_t)max_deg;
-  s_diag.last_veto_time = (uint32_t)time(NULL);
-  diag_save();
-  diag_upload_enqueue(DIAG_UP_VETO, path, reason, (uint8_t)max_deg, x, y, z);
-}
-
-// Reply to a diagnostics request from the settings page: counters + pause
-// window + last-8 ring + last trigger/veto vectors.
-static void send_diag(void) {
-  time_t now = time(NULL);
-  int32_t day = (int32_t)(now / 86400);
-  int32_t ta = (day == s_diag.today_day) ? s_diag.today_a : 0;
-  int32_t tb = (day == s_diag.today_day) ? s_diag.today_b : 0;
-  char ev[180];
-  int off = 0;
-  ev[0] = '\0';
-  int n = s_diag.ev_n;
-  for (int k = 0; k < n && off < (int)sizeof(ev) - 24; k++) {
-    int idx = (s_diag.ev_head - 1 - k + 16) % 8;
-    time_t t = (time_t)s_diag.ev_time[idx];
-    struct tm *tmv = localtime(&t);
-    off += snprintf(ev + off, sizeof(ev) - off, "%02d-%02d %02d:%02d:%02d,%d,%d;",
-                    tmv->tm_mon + 1, tmv->tm_mday, tmv->tm_hour, tmv->tm_min, tmv->tm_sec,
-                    (int)s_diag.ev_path[idx], (int)s_diag.ev_sens[idx]);
-  }
-  char trig_s[32];
-  if (s_diag.last_trig_valid) {
-    snprintf(trig_s, sizeof(trig_s), "%d,%d,%d,%d",
-             (int)s_diag.last_trig_path,
-             (int)s_diag.last_trig_x, (int)s_diag.last_trig_y, (int)s_diag.last_trig_z);
-  } else {
-    trig_s[0] = '\0';
-  }
-  char veto_s[32];
-  if (s_diag.last_veto_reason != DIAG_VETO_NONE) {
-    snprintf(veto_s, sizeof(veto_s), "%d,%d,%d,%d",
-             (int)s_diag.last_veto_reason,
-             (int)s_diag.last_veto_x, (int)s_diag.last_veto_y, (int)s_diag.last_veto_z);
-  } else {
-    veto_s[0] = '\0';
-  }
-  APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_DIAG send a=%d b=%d sleep=%d p0=%lu p1=%lu n=%d ev=%s",
-          (int)ta, (int)tb, (int)s_diag.sleep_last,
-          (unsigned long)s_diag.pause_start, (unsigned long)s_diag.pause_end, n, ev);
-  APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_DIAG vec trig=%s veto=%s vpath=%d deg=%d vt=%lu",
-          trig_s, veto_s, (int)s_diag.last_veto_path, (int)s_diag.last_veto_deg,
-          (unsigned long)s_diag.last_veto_time);
-  if (s_outbox_busy) {
-    s_diag_reply_pending = true;
-    return;
-  }
-  DictionaryIterator *iter;
-  if (app_message_outbox_begin(&iter) == APP_MSG_OK) {
-    dict_write_int32(iter, MESSAGE_KEY_DiagTodayA, ta);
-    dict_write_int32(iter, MESSAGE_KEY_DiagTodayB, tb);
-    dict_write_int32(iter, MESSAGE_KEY_DiagSleepLast, s_diag.sleep_last);
-    dict_write_uint32(iter, MESSAGE_KEY_DiagPauseStart, s_diag.pause_start);
-    dict_write_uint32(iter, MESSAGE_KEY_DiagPauseEnd, s_diag.pause_end);
-    dict_write_cstring(iter, MESSAGE_KEY_DiagEvents, ev);
-    dict_write_cstring(iter, MESSAGE_KEY_DiagLastTrig, trig_s);
-    dict_write_cstring(iter, MESSAGE_KEY_DiagLastVeto, veto_s);
-    dict_write_int32(iter, MESSAGE_KEY_DiagLastVetoDeg, (int32_t)s_diag.last_veto_deg);
-    dict_write_int32(iter, MESSAGE_KEY_DiagLastVetoPath, (int32_t)s_diag.last_veto_path);
-    dict_write_uint32(iter, MESSAGE_KEY_DiagLastVetoTime, s_diag.last_veto_time);
-    s_outbox_busy = true;
-    if (app_message_outbox_send() != APP_MSG_OK) {
-      s_outbox_busy = false;
-    }
-  }
 }
 
 static Window *s_win;
@@ -1163,17 +303,13 @@ static int s_gaze_view_cnt = 0;
 static int s_gaze_away_cnt = 0;
 
 // Viewing-pose tracking for Defense 3 (tap pose gate) & Defense 4 (detail auto-exit):
-// reuses s_gaze_viewing (Path A hysteresis) + s_b_viewing (Path B lying-down raise)
-// + Path R unified RTW_VIEWING (Normal/Aggressive only).
-static bool s_b_viewing = false;
-static int32_t s_b_vx = 0, s_b_vy = 0, s_b_vz = 0;
-static int s_b_away_cnt = 0;
+// gaze hysteresis (animation pose) + RTW unified RTW_VIEWING latch.
 static uint64_t s_last_view_ms = 0;
 static uint64_t s_last_sample_ms = 0;
 static AppTimer *s_detail_exit_timer = NULL;
 static bool s_auto_exiting_detail = false;
 
-// Path R (RTW rev 15) + unified VIEWING latch + controlled lower-off state (Normal/Aggressive only)
+// Path R (RTW rev 15): the ONLY raise engine + unified VIEWING latch + controlled lower-off state
 #define LOWER_OFF_INTERACT_GUARD_MS 2000ULL
 static RtwDetector s_rtw;
 static uint64_t s_rtw_clock_ms = 0;
@@ -1182,9 +318,13 @@ static uint64_t s_rtw_last_veto_ms = 0;
 static bool s_rtw_attempt_vetoed = false;
 static bool s_light_owned = false;
 static uint64_t s_light_owned_ms = 0;
-static uint8_t s_light_owned_path = 0;
 static bool s_has_interact = false;
 static uint64_t s_last_interact_ms = 0;
+// v0.1.36: delayed lower-off timer & snapshot
+static AppTimer *s_lower_off_timer = NULL;
+static uint64_t s_lo_pend_age_ms = 0;
+static uint32_t s_lo_pend_delay_ms = 0;
+static int16_t s_lo_pend_x = 0, s_lo_pend_y = 0, s_lo_pend_z = 0;
 
 static double anim_phase_sec(void) {
   return (double)s_phase_ticks * 0.25;
@@ -1231,89 +371,7 @@ static int s_bh_head = 0;
 static int s_bh_count = 0;
 static BezelCandidate s_bezel_cand;
 
-// Dual-path Smart Raise Light state (ported verbatim from Suunto Core Like v0.9.28)
-// Path A: absolute pose machine
-static bool s_pa_armed = false;
-static int s_pa_settle = 0;
-static int s_pa_confirm = 0;                              // v0.1.25/26/28 confirmation counter (0=off)
-static int s_pa_conf_grace = 0;                           // v0.1.28 brief rim-bounce grace counter
-static int16_t s_pa_rx = 0, s_pa_ry = 0, s_pa_rz = 0;
-static uint64_t s_pa_anchor_ms = 0;
-static bool s_pa_in_cone = false;
-static uint64_t s_pa_entry_ms = 0;
-static bool s_pa_has_ema = false;
-static double s_pa_ex = 0.0, s_pa_ey = 0.0, s_pa_ez = 0.0;
-static int16_t s_pa_ring_x[WRA_SETTLED_RING];
-static int16_t s_pa_ring_y[WRA_SETTLED_RING];
-static int16_t s_pa_ring_z[WRA_SETTLED_RING];
-static int s_pa_ring_idx = 0;
-static int s_pa_ring_n = 0;
-// v0.1.30 PROP_1_POST_MEAN post-entry gait hold buffer + dip grace + Tier-1 attempt counters
-static int16_t s_pa_post_x[WRA_GAIT_HOLD_MIN_N];
-static int16_t s_pa_post_y[WRA_GAIT_HOLD_MIN_N];
-static int16_t s_pa_post_z[WRA_GAIT_HOLD_MIN_N];
-static int s_pa_post_idx = 0;
-static int s_pa_post_n = 0;
-static int s_pa_hold_dip = 0;
-static uint32_t s_pa_ticks = 0;
-static uint32_t s_pa_first_entry_tick = 0;
-static bool s_pa_has_first_entry = false;
-static uint8_t s_pa_re_drift = 0;
-static uint8_t s_pa_re_adev = 0;
-static uint8_t s_pa_re_both = 0;
-static uint8_t s_pa_hold_dip_tot = 0;
-static uint8_t s_pa_gait_hold_hit = 0;
-// Path B: relative rotation vs a still-window-refreshed resting baseline + 3-stage confirmation (v0.1.21/0.1.22)
-enum {
-  RB_STAGE_IDLE     = 0,
-  RB_STAGE_ROTATE   = 1,  // Stage 1: waiting for >= 35/32 deg within 2 s (v0.1.25 RTW)
-  RB_STAGE_WAIT_END = 2,  // Stage 2: waiting for EMA angle plateau (200 ms < 2.5 deg, max 900 ms)
-  RB_STAGE_DELAY    = 3,  // Stage 2.5: 0.20 s post-plateau gap (>10 deg drift cancels; v0.1.25 RTW)
-  RB_STAGE_CONFIRM  = 4   // Stage 3: 0.40 s RTW confirm (per-tick pose, skip 3 samples RMS, dead-still veto)
-};
-static bool s_rb_valid = false;
-static int32_t s_rb_bx = 0, s_rb_by = 0, s_rb_bz = 0;
-static int s_rb_still = 0;
-static int16_t s_rb_wx = 0, s_rb_wy = 0, s_rb_wz = 0;   // still-window anchor
-static int s_rb_stage = RB_STAGE_IDLE;
-static uint64_t s_rb_start_ms = 0;
-static int s_rb_wait_n = 0;
-static double s_rb_ex = 0.0, s_rb_ey = 0.0, s_rb_ez = 0.0; // Stage 2+ EMA smoothed vector
-static double s_rb_px = 0.0, s_rb_py = 0.0, s_rb_pz = 0.0; // Stage 2.5 plateau reference vector
-static int s_rb_delay_n = 0;
-static int16_t s_rb_theta_x10[WRB_PLATEAU_SAMPLES];        // Stage 2 200 ms theta ring (0.1 deg)
-static int s_rb_plat_idx = 0;
-static int s_rb_plat_n = 0;
-static int s_rb_max_deg_x10 = 0;                           // max rotation angle in this Path B attempt
-static uint64_t s_rb_motion_end_ms = 0;
-static int32_t s_rb_conf_d2[WRB_CONFIRM_SAMPLES];
-static int s_rb_conf_n = 0;
-static int64_t s_rb_conf_sumsq = 0;
-// v0.1.32 Path B P0/P1/P2'/P5/M2/S0 state
-static int16_t s_rb_rate_hist[WRB_RATE_HIST_N];
-static int s_rb_rate_n = 0;
-static int s_rb_peak_rate_x10 = 0;
-static int s_rb_prog_max_x10 = 0;
-static int s_rb_prog_n = 0;
-static int s_rb_tot_n = 0;
-static bool s_rb_was_extended = false;
-static int s_rb_min_span_x10 = 0;                            // v0.1.33 D5: min 200 ms span in stage 2
-static uint64_t s_rb_cur_ms = 0;                             // v0.1.33 D5: current sample clock for ring ages
-static bool s_rb_post_fire_hold = false;
-static int s_rb_post_fire_away = 0;
-static bool s_rb_has_last_trig = false;
-static int16_t s_rb_last_tx = 0, s_rb_last_ty = 0, s_rb_last_tz = 0;
-static int16_t s_rb_rest_x[WRB_REST_ANCH_K];
-static int16_t s_rb_rest_y[WRB_REST_ANCH_K];
-static int16_t s_rb_rest_z[WRB_REST_ANCH_K];
-static uint64_t s_rb_rest_ms[WRB_REST_ANCH_K];             // v0.1.33 D5: per-anchor timestamp for ring age telemetry
-static int16_t s_rb_pose_x[WRB_POSE_RING_N];               // v0.1.33 D3/A5: 800 ms pose EMA ring (idle-move + settle-verify)
-static int16_t s_rb_pose_y[WRB_POSE_RING_N];
-static int16_t s_rb_pose_z[WRB_POSE_RING_N];
-static int s_rb_pose_idx = 0;
-static int s_rb_pose_n = 0;
-static int s_rb_rest_n = 0;
-static uint64_t s_rb_last_refill_ms = 0;
+// Raise-to-Wake: Path R (RTW rev 15) is the only engine; see rtw_path.c.
 static uint64_t s_last_light_ms = 0;
 
 /* ---------------------------------------------------------- layout consts */
@@ -3385,17 +2443,73 @@ static void trigger_interact_window(const char *reason) {
 
 static bool is_viewing_pose(void) {
   return s_accel_subscribed &&
-         (s_gaze_viewing || s_b_viewing || (s_raise_sens > 0 && s_rtw.state == RTW_VIEWING));
+         (s_gaze_viewing || (s_smart_light && s_rtw.state == RTW_VIEWING));
+}
+
+static void cancel_lower_off_timer(const char *reason) {
+  if (s_lower_off_timer) {
+    app_timer_cancel(s_lower_off_timer);
+    s_lower_off_timer = NULL;
+    if (reason) {
+      APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_LIGHT lower_off_cancelled reason=%s", reason);
+    }
+  }
+}
+
+static void execute_lower_off(uint64_t age_ms, uint32_t delay_ms,
+                              int16_t x, int16_t y, int16_t z) {
+  s_light_owned = false;
+  light_enable(false);
+  APP_LOG(APP_LOG_LEVEL_INFO,
+          "SOLUNAR_LIGHT lower_off age_ms=%lu delay_ms=%lu x=%d y=%d z=%d",
+          (unsigned long)age_ms, (unsigned long)delay_ms,
+          (int)x, (int)y, (int)z);
+}
+
+static void lower_off_delay_cb(void *ctx) {
+  (void)ctx;
+  s_lower_off_timer = NULL;
+  if (!s_smart_light || s_lower_off_delay == LOWER_OFF_OFF) {
+    s_light_owned = false;
+    return;
+  }
+  if (window_stack_get_top_window() != s_win) {
+    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_LIGHT lower_off_blocked reason=not_main_win age_ms=%lu",
+            (unsigned long)s_lo_pend_age_ms);
+    s_light_owned = false;
+    return;
+  }
+  if (s_has_interact && s_rtw_clock_ms >= s_last_interact_ms &&
+      (s_rtw_clock_ms - s_last_interact_ms) < LOWER_OFF_INTERACT_GUARD_MS) {
+    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_LIGHT lower_off_blocked reason=recent_interact age_ms=%lu",
+            (unsigned long)s_lo_pend_age_ms);
+    s_light_owned = false;
+    return;
+  }
+  // RTW semantics: only the engine's own viewing box counts as "returned to viewing
+  // pose" (the looser gaze z-threshold must NOT cancel a pending lower-off).
+  if (rtw_detector_in_view(&s_rtw)) {
+    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_LIGHT lower_off_cancelled reason=return_view");
+    rtw_detector_enter_viewing(&s_rtw, s_rtw_clock_ms);
+    return;
+  }
+  execute_lower_off(s_lo_pend_age_ms, s_lo_pend_delay_ms,
+                    s_lo_pend_x, s_lo_pend_y, s_lo_pend_z);
 }
 
 static void mark_user_interaction(uint64_t ts_ms) {
   (void)ts_ms;
   s_has_interact = true;
   s_last_interact_ms = s_rtw_clock_ms;
+  if (s_lower_off_timer) {
+    cancel_lower_off_timer("interact");
+    s_light_owned = false;
+  }
 }
 
 static void rtw_update_lying_from_hour(int hour) {
-  bool night = (hour >= RTW_LYING_NIGHT_START_HOUR || hour < RTW_LYING_NIGHT_END_HOUR);
+  bool night = (s_raise_mode == RAISE_MODE_WITH_LYING) &&
+               (hour >= RTW_LYING_NIGHT_START_HOUR || hour < RTW_LYING_NIGHT_END_HOUR);
   rtw_detector_set_lying_view(&s_rtw, night);
 }
 
@@ -3452,8 +2566,6 @@ static void sync_detail_auto_exit(const char *reason) {
 
 static void on_gaze_enter(void) {
   cancel_away_timer();
-  s_b_viewing = false;
-  s_b_away_cnt = 0;
   sync_detail_auto_exit("gaze_view");
   if (s_anim_mode == ANIM_MODE_LOOKING && window_stack_get_top_window() == s_win) {
     start_anim_playing("gaze_view", false);
@@ -3530,337 +2642,17 @@ static void bezel_reset_state(void) {
 static int vec_angle_x10_d(double ax, double ay, double az,
                            double bx, double by, double bz);
 
-static int rb_nearest_rest_dist_x10(double x, double y, double z, bool excl_hanging);
-
-// v0.1.33 D2: dual-manifold viewing zone (pose-only part; M2 fire also requires max_deg >= 35 deg)
-static bool rb_in_view_manifold(double x, double y, double z) {
-  // Manifold 1: face-up / semi-reclined chest viewing
-  if (z <= (double)WRB_CHEST_Z_MAX && y <= (double)WRB_VIEW_Y_MAX) return true;
-  // Manifold 2: supine eye-level viewing (arm raised overhead, face toward eyes)
-  if (y <= (double)WRB_M2_Y_MAX && z >= (double)WRB_CHEST_Z_MAX && z <= (double)WRB_M2_Z_MAX &&
-      fabs(x) <= (double)WRB_M2_X_ABS) return true;
-  return false;
-}
-
-static bool rb_is_chest_anchor(void) {
-  return s_rb_bz <= WRB_CHEST_Z_MAX;
-}
-
-static bool rb_is_hanging_anchor(void) {
-  return s_rb_by >= WRB_HANG_Y_MIN;
-}
-
-static int rb_ctx_raise_deg_x10(void) {
-  if (rb_is_chest_anchor()) return WRB_CHEST_RAISE_X10;
-  return wrb_raise_deg_x10();
-}
-
-static int rb_ctx_st1_n(void) {
-  return rb_is_chest_anchor() ? WRB_CHEST_ST1_N : WRB_RAISE_WINDOW_N;
-}
-
-static void rb_sync_diag_snap(void) {
-  s_pb_diag_snap.valid = 1;
-  s_pb_diag_snap.b_valid = s_rb_valid ? 1 : 0;
-  s_pb_diag_snap.bx = (int16_t)s_rb_bx;
-  s_pb_diag_snap.by = (int16_t)s_rb_by;
-  s_pb_diag_snap.bz = (int16_t)s_rb_bz;
-  // v0.1.33 D5: rate/span/ring telemetry snapshot
-  s_pb_diag_snap.rate = (uint8_t)(s_rb_peak_rate_x10 > 255 ? 255 : s_rb_peak_rate_x10);
-  s_pb_diag_snap.sp200 = (uint8_t)(s_rb_min_span_x10 > 255 ? 255 : s_rb_min_span_x10);
-  s_pb_diag_snap.rest_n = (uint8_t)s_rb_rest_n;
-  int nd = 9999;
-  if (s_rb_pose_n > 0) {
-    int j1 = (s_rb_pose_idx - 1 + WRB_POSE_RING_N) % WRB_POSE_RING_N;
-    nd = rb_nearest_rest_dist_x10((double)s_rb_pose_x[j1], (double)s_rb_pose_y[j1],
-                                  (double)s_rb_pose_z[j1], false);
-  }
-  s_pb_diag_snap.near_d10 = (uint8_t)(nd > 180 ? 180 : nd);
-  for (int k = 0; k < WRB_REST_ANCH_K; k++) {
-    if (k < s_rb_rest_n) {
-      s_pb_diag_snap.ring_x[k] = s_rb_rest_x[k];
-      s_pb_diag_snap.ring_y[k] = s_rb_rest_y[k];
-      s_pb_diag_snap.ring_z[k] = s_rb_rest_z[k];
-      uint64_t age_ms = (s_rb_cur_ms >= s_rb_rest_ms[k]) ? (s_rb_cur_ms - s_rb_rest_ms[k]) : 0;
-      s_pb_diag_snap.ring_age[k] = (uint8_t)((age_ms / 1000ULL) > 255ULL ? 255ULL : (age_ms / 1000ULL));
-    } else {
-      s_pb_diag_snap.ring_x[k] = 0;
-      s_pb_diag_snap.ring_y[k] = 0;
-      s_pb_diag_snap.ring_z[k] = 0;
-      s_pb_diag_snap.ring_age[k] = 0;
-    }
-  }
-}
-
-static void rb_record_rest_anchor(int16_t x, int16_t y, int16_t z, uint64_t sample64) {
-  bool distinct = true;
-  if (s_rb_rest_n > 0) {
-    int last = s_rb_rest_n - 1;
-    int d10 = vec_angle_x10_d((double)s_rb_rest_x[last], (double)s_rb_rest_y[last], (double)s_rb_rest_z[last],
-                              (double)x, (double)y, (double)z);
-    if (d10 <= 80) {
-      s_rb_rest_x[last] = x; s_rb_rest_y[last] = y; s_rb_rest_z[last] = z;
-      s_rb_rest_ms[last] = sample64;
-      distinct = false;
-    }
-  }
-  if (distinct) {
-    if (s_rb_rest_n < WRB_REST_ANCH_K) {
-      s_rb_rest_x[s_rb_rest_n] = x; s_rb_rest_y[s_rb_rest_n] = y; s_rb_rest_z[s_rb_rest_n] = z;
-      s_rb_rest_ms[s_rb_rest_n] = sample64;
-      s_rb_rest_n++;
-    } else {
-      for (int k = 0; k < WRB_REST_ANCH_K - 1; k++) {
-        s_rb_rest_x[k] = s_rb_rest_x[k + 1];
-        s_rb_rest_y[k] = s_rb_rest_y[k + 1];
-        s_rb_rest_z[k] = s_rb_rest_z[k + 1];
-        s_rb_rest_ms[k] = s_rb_rest_ms[k + 1];
-      }
-      s_rb_rest_x[WRB_REST_ANCH_K - 1] = x;
-      s_rb_rest_y[WRB_REST_ANCH_K - 1] = y;
-      s_rb_rest_z[WRB_REST_ANCH_K - 1] = z;
-      s_rb_rest_ms[WRB_REST_ANCH_K - 1] = sample64;
-    }
-  }
-  rb_sync_diag_snap();
-  if (distinct || s_rb_last_refill_ms == 0 || sample64 > s_rb_last_refill_ms + 3000ULL) {
-    s_rb_last_refill_ms = sample64;
-    diag_upload_enqueue(DIAG_UP_REFILL, 1, 0, 0, x, y, z);
-    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_LIGHT path_b_refill valid=%d x=%d y=%d z=%d n=%d",
-            s_rb_valid ? 1 : 0, (int)x, (int)y, (int)z, s_rb_rest_n);
-  }
-}
-
-// v0.1.33 D1/A5: nearest distance to rest anchors; the MAIN BASELINE is ALWAYS part of
-// the check set (closes the ring-vs-baseline blind spot). excl_hanging skips vertical
-// hanging-arm anchors (x >= 600 && |z| < 350) per D1 (replaces the fragile |z|>=700 switch).
-static int rb_nearest_rest_dist_x10(double x, double y, double z, bool excl_hanging) {
-  int best = 9999;
-  for (int k = 0; k < s_rb_rest_n; k++) {
-    if (excl_hanging && (s_rb_rest_x[k] >= 600 && abs((int)s_rb_rest_z[k]) < 350)) continue;
-    int d10 = vec_angle_x10_d((double)s_rb_rest_x[k], (double)s_rb_rest_y[k], (double)s_rb_rest_z[k],
-                              x, y, z);
-    if (d10 < best) best = d10;
-  }
-  if (s_rb_valid && !(excl_hanging && (s_rb_bx >= 600 && abs((int)s_rb_bz) < 350))) {
-    int d10 = vec_angle_x10_d((double)s_rb_bx, (double)s_rb_by, (double)s_rb_bz, x, y, z);
-    if (d10 < best) best = d10;
-  }
-  return best;
-}
-
-// v0.1.33 D3/A5: 800 ms pose EMA ring helpers (updated every Path B tick)
-static void rb_pose_ring_push(int32_t fx, int32_t fy, int32_t fz) {
-  s_rb_pose_x[s_rb_pose_idx] = (int16_t)fx;
-  s_rb_pose_y[s_rb_pose_idx] = (int16_t)fy;
-  s_rb_pose_z[s_rb_pose_idx] = (int16_t)fz;
-  s_rb_pose_idx = (s_rb_pose_idx + 1) % WRB_POSE_RING_N;
-  if (s_rb_pose_n < WRB_POSE_RING_N) s_rb_pose_n++;
-}
-
-// D3 dynamic idle move: angle between current pose and the pose 400 ms (20 samples) ago.
-static int rb_idle_move_x10(void) {
-  if (s_rb_pose_n < 20) return 0;
-  int j1 = (s_rb_pose_idx - 1 + WRB_POSE_RING_N) % WRB_POSE_RING_N;
-  int j20 = (s_rb_pose_idx - 20 + WRB_POSE_RING_N) % WRB_POSE_RING_N;
-  return vec_angle_x10_d((double)s_rb_pose_x[j1], (double)s_rb_pose_y[j1], (double)s_rb_pose_z[j1],
-                         (double)s_rb_pose_x[j20], (double)s_rb_pose_y[j20], (double)s_rb_pose_z[j20]);
-}
-
-// A5 settle-verify: max angular displacement across the last 800 ms vs the current pose.
-static bool rb_pose_settle_ok(void) {
-  if (s_rb_pose_n < WRB_POSE_RING_N) return false;
-  int j1 = (s_rb_pose_idx - 1 + WRB_POSE_RING_N) % WRB_POSE_RING_N;
-  int maxd = 0;
-  for (int k = 0; k < WRB_POSE_RING_N; k++) {
-    int d10 = vec_angle_x10_d((double)s_rb_pose_x[k], (double)s_rb_pose_y[k], (double)s_rb_pose_z[k],
-                              (double)s_rb_pose_x[j1], (double)s_rb_pose_y[j1], (double)s_rb_pose_z[j1]);
-    if (d10 > maxd) maxd = d10;
-  }
-  return maxd < (int)WRB_IDLE_STILL_X10;
-}
-
-// D3: after st1_exp/slow vetoes, if truly stationary for 400 ms and not near the last light,
-// re-anchor the baseline to the current pose immediately (kills the 17:29 stale-anchor loop).
-static void rb_static_reanchor_if_still(uint64_t sample64) {
-  if (s_rb_pose_n < 20) return;
-  if (rb_idle_move_x10() >= (int)WRB_IDLE_STILL_X10) return;
-  int j1 = (s_rb_pose_idx - 1 + WRB_POSE_RING_N) % WRB_POSE_RING_N;
-  bool near_last = s_rb_has_last_trig &&
-    (vec_angle_x10_d((double)s_rb_last_tx, (double)s_rb_last_ty, (double)s_rb_last_tz,
-                     (double)s_rb_pose_x[j1], (double)s_rb_pose_y[j1], (double)s_rb_pose_z[j1])
-     < WRB_M2_VIEW_GUARD_X10);
-  if (near_last) return;
-  s_rb_bx = (int32_t)s_rb_pose_x[j1];
-  s_rb_by = (int32_t)s_rb_pose_y[j1];
-  s_rb_bz = (int32_t)s_rb_pose_z[j1];
-  s_rb_valid = true;
-  rb_record_rest_anchor((int16_t)s_rb_bx, (int16_t)s_rb_by, (int16_t)s_rb_bz, sample64);
-  APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_LIGHT path_b_static_reanchor x=%d y=%d z=%d",
-          (int)s_rb_bx, (int)s_rb_by, (int)s_rb_bz);
-}
-
-// v0.1.33 D1/A2: Path A return-to-rest veto with return-leg signature.
-// Veto only when the END pose is within 20 deg of a rest anchor AND the attempt
-// swung >= 10 deg away from that anchor before coming back (apex-end gap).
-static bool rb_a_return_veto(double fx, double fy, double fz) {
-  // Find nearest rest anchor excluding vertical hanging-arm anchors (D1: no |z|>=700 switch)
-  int best = 9999;
-  double ax = 0.0, ay = 0.0, az = 0.0;
-  bool have = false;
-  for (int k = 0; k < s_rb_rest_n; k++) {
-    if (s_rb_rest_x[k] >= 600 && abs((int)s_rb_rest_z[k]) < 350) continue;
-    int d10 = vec_angle_x10_d((double)s_rb_rest_x[k], (double)s_rb_rest_y[k], (double)s_rb_rest_z[k],
-                              fx, fy, fz);
-    if (d10 < best) {
-      best = d10;
-      ax = (double)s_rb_rest_x[k]; ay = (double)s_rb_rest_y[k]; az = (double)s_rb_rest_z[k];
-      have = true;
-    }
-  }
-  if (s_rb_valid && !(s_rb_bx >= 600 && abs((int)s_rb_bz) < 350)) {
-    int d10 = vec_angle_x10_d((double)s_rb_bx, (double)s_rb_by, (double)s_rb_bz, fx, fy, fz);
-    if (d10 < best) {
-      best = d10;
-      ax = (double)s_rb_bx; ay = (double)s_rb_by; az = (double)s_rb_bz;
-      have = true;
-    }
-  }
-  if (!have || best > (int)WRB_REST_VETO_X10) return false;
-  // apex = max distance to that anchor across the A 600 ms EMA ring + the current pose
-  int apex = best;
-  for (int k = 0; k < s_pa_ring_n; k++) {
-    int d10 = vec_angle_x10_d(ax, ay, az,
-                              (double)s_pa_ring_x[k], (double)s_pa_ring_y[k], (double)s_pa_ring_z[k]);
-    if (d10 > apex) apex = d10;
-  }
-  return (apex - best) >= (int)WRB_REST_RETURN_GAP_X10;
-}
-
-static void rb_update_rate(int th_x10) {
-  if (s_rb_rate_n < WRB_RATE_HIST_N) {
-    s_rb_rate_hist[s_rb_rate_n++] = (int16_t)th_x10;
-  } else {
-    for (int k = 0; k < WRB_RATE_HIST_N - 1; k++) {
-      s_rb_rate_hist[k] = s_rb_rate_hist[k + 1];
-    }
-    s_rb_rate_hist[WRB_RATE_HIST_N - 1] = (int16_t)th_x10;
-  }
-  if (s_rb_rate_n >= 6) {
-    int n_int = s_rb_rate_n - 1;
-    int delta = (int)s_rb_rate_hist[s_rb_rate_n - 1] - (int)s_rb_rate_hist[0];
-    int rate_200 = (delta * 10) / n_int;
-    if (rate_200 > s_rb_peak_rate_x10) s_rb_peak_rate_x10 = rate_200;
-  }
-}
-
-static void rb_reset_confirm(void) {
-  s_rb_stage = RB_STAGE_IDLE;
-  s_rb_wait_n = 0;
-  s_rb_ex = 0.0; s_rb_ey = 0.0; s_rb_ez = 0.0;
-  s_rb_px = 0.0; s_rb_py = 0.0; s_rb_pz = 0.0;
-  s_rb_delay_n = 0;
-  s_rb_plat_idx = 0;
-  s_rb_plat_n = 0;
-  s_rb_max_deg_x10 = 0;
-  s_rb_motion_end_ms = 0;
-  s_rb_conf_n = 0;
-  s_rb_conf_sumsq = 0;
-  s_rb_rate_n = 0;
-  s_rb_peak_rate_x10 = 0;
-  s_rb_prog_max_x10 = 0;
-  s_rb_prog_n = 0;
-  s_rb_tot_n = 0;
-  s_rb_was_extended = false;
-  s_rb_min_span_x10 = 0;
-}
-
-static void rb_cancel_and_reanchor(uint64_t sample64, int drift_x10, const char *from_stage,
-                                   int16_t x, int16_t y, int16_t z) {
-  // Hand moved > 10 deg away from plateau: cancel attempt & report telemetry.
-  // v0.1.32 M2 anti-deadlock guard: NEVER re-anchor onto a pose inside VIEW_ZONE_B
-  // or within 20 deg of last trigger pose (preserve existing resting anchor instead!).
-  int32_t new_bx = (int32_t)(s_rb_px + (s_rb_px >= 0 ? 0.5 : -0.5));
-  int32_t new_by = (int32_t)(s_rb_py + (s_rb_py >= 0 ? 0.5 : -0.5));
-  int32_t new_bz = (int32_t)(s_rb_pz + (s_rb_pz >= 0 ? 0.5 : -0.5));
-  double cur_ex = s_rb_ex, cur_ey = s_rb_ey, cur_ez = s_rb_ez;
-  bool near_last = s_rb_has_last_trig &&
-                   (vec_angle_x10_d((double)s_rb_last_tx, (double)s_rb_last_ty, (double)s_rb_last_tz,
-                                    s_rb_px, s_rb_py, s_rb_pz) < WRB_M2_VIEW_GUARD_X10);
-  bool can_reanchor = !rb_in_view_manifold(s_rb_px, s_rb_py, s_rb_pz) && !near_last;
-  int max_deg = (s_rb_max_deg_x10 + 5) / 10;
-  rb_sync_diag_snap();
-  diag_upload_enqueue(DIAG_UP_VETO, 1, DIAG_VETO_CANCEL_DRIFT, (uint8_t)(max_deg > 180 ? 180 : max_deg), x, y, z);
-  rb_reset_confirm();
-  if (can_reanchor) {
-    s_rb_bx = new_bx; s_rb_by = new_by; s_rb_bz = new_bz;
-    s_rb_valid = true;
-    rb_record_rest_anchor((int16_t)new_bx, (int16_t)new_by, (int16_t)new_bz, sample64);
-  }
-  s_rb_still = 0;
-  if (s_rb_valid) {
-    s_rb_stage = RB_STAGE_ROTATE;
-    s_rb_start_ms = sample64;
-    s_rb_ex = cur_ex; s_rb_ey = cur_ey; s_rb_ez = cur_ez;
-    int th0 = vec_angle_x10_d(s_rb_ex, s_rb_ey, s_rb_ez,
-                              (double)s_rb_bx, (double)s_rb_by, (double)s_rb_bz);
-    s_rb_max_deg_x10 = th0;
-    rb_update_rate(th0);
-  }
-  APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_LIGHT path_b_%s_cancel sens=%d drift10=%d reanch=%d",
-          from_stage, s_raise_sens, drift_x10, can_reanchor ? 1 : 0);
-}
-
-static void pa_reset_attempt_diag(void) {
-  s_pa_post_idx = 0;
-  s_pa_post_n = 0;
-  s_pa_hold_dip = 0;
-  s_pa_has_first_entry = false;
-  s_pa_re_drift = 0;
-  s_pa_re_adev = 0;
-  s_pa_re_both = 0;
-  s_pa_hold_dip_tot = 0;
-  s_pa_gait_hold_hit = 0;
-}
-
 static void smart_raise_reset(void) {
-  s_pa_armed = false;
-  s_pa_settle = 0;
-  s_pa_confirm = 0;
-  s_pa_conf_grace = 0;
-  s_pa_rx = 0; s_pa_ry = 0; s_pa_rz = 0;
-  s_pa_anchor_ms = 0;
-  s_pa_in_cone = false;
-  s_pa_entry_ms = 0;
-  s_pa_has_ema = false;
-  s_pa_ex = 0.0; s_pa_ey = 0.0; s_pa_ez = 0.0;
-  s_pa_ring_idx = 0;
-  s_pa_ring_n = 0;
-  pa_reset_attempt_diag();
-  s_rb_valid = false;
-  s_rb_bx = 0; s_rb_by = 0; s_rb_bz = 0;
-  s_rb_still = 0;
-  s_rb_wx = 0; s_rb_wy = 0; s_rb_wz = 0;
-  s_rb_start_ms = 0;
-  s_rb_post_fire_hold = false;
-  s_rb_post_fire_away = 0;
-  s_rb_has_last_trig = false;
-  s_rb_last_tx = 0; s_rb_last_ty = 0; s_rb_last_tz = 0;
-  s_rb_rest_n = 0;
-  s_rb_last_refill_ms = 0;
-  s_pb_diag_snap.valid = 0;
-  rb_reset_confirm();
-  memset(s_rb_conf_d2, 0, sizeof(s_rb_conf_d2));
-  // Path R (RTW rev 15) reset; Normal -> 420 mg / 3, Aggressive -> 330 mg / 3
-  unsigned rtw_lvl = (s_raise_sens == 2) ? RTW_SENSITIVITY_HIGH : RTW_SENSITIVITY_NORMAL;
-  rtw_detector_init(&s_rtw, RTW_SENSITIVITY_CONFIRM_SAMPLES(rtw_lvl),
-                    RTW_SENSITIVITY_ROTATION_MG(rtw_lvl));
-  rtw_detector_set_view_angle(&s_rtw, RTW_VIEW_ANGLE_STANDARD);
+  cancel_lower_off_timer(NULL);
+  // Path R (RTW rev 15) reset: Normal params (420 mg / 3 samples) in both scene modes;
+  // ViewAngle (-530/-380/-230) applies in both; LYING_VIEW armed only in With Lying at night.
+  rtw_detector_init(&s_rtw, RTW_SENSITIVITY_CONFIRM_SAMPLES(RTW_SENSITIVITY_NORMAL),
+                    RTW_SENSITIVITY_ROTATION_MG(RTW_SENSITIVITY_NORMAL));
+  rtw_detector_set_view_angle(&s_rtw, (unsigned)s_view_angle);
   rtw_sync_lying_from_clock();
   s_rtw_decim = 1;
   s_rtw_attempt_vetoed = false;
   s_light_owned = false;
-  s_pr_diag_snap.valid = 0;
 }
 
 static bool smart_light_can_fire(uint64_t ts_ms) {
@@ -3872,7 +2664,7 @@ static bool smart_light_can_fire(uint64_t ts_ms) {
     }
     return false;
   }
-  return (ts_ms - s_last_light_ms) > (uint64_t)wr_cooldown_ms();
+  return (ts_ms - s_last_light_ms) > (uint64_t)RTW_RELIGHT_COOLDOWN_MS;
 }
 
 static void bezel_hist_push(int16_t x, int16_t y, int16_t z) {
@@ -3945,871 +2737,118 @@ static void register_bezel_tap(uint64_t ts_ms, uint64_t onset_ms, const char *sr
                       ? (long)(onset_ms - s_last_view_ms)
                       : -1L;
       APP_LOG(APP_LOG_LEVEL_INFO,
-              "SOLUNAR_GESTURE tap_reject_pose src=%s view=%d bview=%d age_ms=%ld",
-              src, s_gaze_viewing ? 1 : 0, s_b_viewing ? 1 : 0, age_ms);
-      diag_upload_enqueue(DIAG_UP_TAP_REJECT, 0, DIAG_TAP_REJ_POSE, 0, 0, 0, 0);
+              "SOLUNAR_GESTURE tap_reject_pose src=%s view=%d age_ms=%ld",
+              src, s_gaze_viewing ? 1 : 0, age_ms);
       return;
     }
   }
 
   s_last_toggle_ms = ts_ms;
   mark_user_interaction(ts_ms);
-  diag_upload_enqueue(DIAG_UP_TAP_OK, 0, 0, 0, 0, 0, 0);
   toggle_detail_page(src);
 }
 
-// Single Smart Raise Light arbitration point (v0.1.20; extended for Path R in v0.1.35):
-// Path A (path=0), Path B (path=1), and Path R (path=2) submit trigger candidates here.
-// Enforces global cooldown (s_last_light_ms / wr_cooldown_ms()), consumes competing
-// in-flight state, latches unified RTW_VIEWING in Normal/Aggressive, and fires once.
-static bool try_fire_smart_light(int path, uint64_t sample64,
-                                 int16_t x, int16_t y, int16_t z, int meta) {
-  if (!smart_light_can_fire(sample64)) {
-    if (path == 1) rb_sync_diag_snap();
-    diag_upload_enqueue(DIAG_UP_VETO, (uint8_t)path, DIAG_VETO_COOLDOWN, 0, x, y, z);
-    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_LIGHT cooldown_skip path=%c sens=%d",
-            diag_path_char((uint8_t)path), s_raise_sens);
+// Single raise arbitration point (v0.1.36, pure RTW): Path R submits trigger
+// candidates here. Enforces Quiet Time + global relight cooldown, latches light
+// ownership, and fires once. Path R is already in VIEWING when it raises.
+static bool try_fire_smart_light(uint64_t sample64, int16_t x, int16_t y, int16_t z) {
+  // Respect Quiet Time (default OFF): when enabled and OS Quiet Time is active,
+  // suppress raises; lower-off remains active unaffected (RTW Quiet Time semantics).
+  if (s_quiet_time && quiet_time_is_active()) {
+    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_LIGHT quiet_time_skip mode=%d", s_raise_mode);
     return false;
   }
 
+  if (!smart_light_can_fire(sample64)) {
+    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_LIGHT cooldown_skip mode=%d", s_raise_mode);
+    return false;
+  }
+
+  cancel_lower_off_timer("new_raise");
   s_last_light_ms = sample64;
-  s_pa_armed = false;
-  s_pa_settle = 0;
-  s_pa_confirm = 0;
-  s_pa_conf_grace = 0;
-  s_pa_in_cone = false;
-  pa_reset_attempt_diag();
-  rb_reset_confirm();
-  s_rb_still = 0;
-  // v0.1.32 P0a: do NOT disarm s_rb_valid on trigger (preserve resting anchor for consecutive raises);
-  // latch s_rb_post_fire_hold so staying at the trigger pose never double-triggers after cooldown.
-  s_rb_post_fire_hold = true;
-  s_rb_post_fire_away = 0;
-  s_rb_has_last_trig = true;
-  s_rb_last_tx = x; s_rb_last_ty = y; s_rb_last_tz = z;
-  rb_sync_diag_snap();
+  s_light_owned = true;
+  s_light_owned_ms = s_rtw_clock_ms;
 
-  // v0.1.35: Unified VIEWING latch & light ownership for controlled lower-off (Normal/Aggressive only).
-  // Conservative (s_raise_sens == 0) remains byte-for-byte identical to v0.1.33.
-  if (s_raise_sens > 0) {
-    s_light_owned = true;
-    s_light_owned_ms = s_rtw_clock_ms;
-    s_light_owned_path = (uint8_t)path;
-    if (path != 2) {
-      rtw_detector_enter_viewing(&s_rtw, s_rtw_clock_ms);
-    }
-  }
-
-  uint8_t pr_box = s_pr_diag_snap.box;
-  uint16_t pr_rot = s_pr_diag_snap.rot_mg;
-  uint16_t pr_v2r = s_pr_diag_snap.v2r_ms;
-  diag_record_light(path, x, y, z);
   light_enable_interaction();
-  if (path == 0) {
-    APP_LOG(APP_LOG_LEVEL_INFO,
-            "SOLUNAR_LIGHT trigger path=A sens=%d z=%d cos1000=%d",
-            s_raise_sens, (int)z, meta);
-  } else if (path == 1) {
-    APP_LOG(APP_LOG_LEVEL_INFO,
-            "SOLUNAR_LIGHT trigger path=B sens=%d sumsq=%d",
-            s_raise_sens, meta);
-  } else {
-    APP_LOG(APP_LOG_LEVEL_INFO,
-            "SOLUNAR_LIGHT trigger path=R sens=%d box=%s rot_mg=%u v2r_ms=%u",
-            s_raise_sens, rtw_box_name(pr_box), (unsigned)pr_rot, (unsigned)pr_v2r);
-  }
+  APP_LOG(APP_LOG_LEVEL_INFO,
+          "SOLUNAR_LIGHT trigger path=R mode=%d box=%s rot_mg=%u v2r_ms=%u",
+          s_raise_mode, rtw_box_name(s_rtw.last_box),
+          (unsigned)rtw_detector_rot_mg(&s_rtw), (unsigned)s_rtw.view_to_raise_ms);
   return true;
 }
 
-// Dual-path Smart Raise Light step (Suunto Core Like v0.9.28 + v0.1.19/0.1.20 tuning).
-// Returns 0 (no trigger), 1 (Path A lit), or 2 (Path B lit).
+// Raise-to-Wake step (v0.1.36, pure RTW): Path R is the only engine, fed at 25 Hz by
+// 2:1 decimation of the 50 Hz stream (RTW_SAMPLE_INTERVAL_MS cadence). Lower-off follows
+// RTW semantics: LOWERED starts the configurable delay; returning to a viewing box cancels it.
+// Returns 1 if this sample lit the backlight, else 0.
 static int step_smart_raise_light(int16_t x, int16_t y, int16_t z,
-                                  int wj, uint64_t sample64) {
+                                  uint64_t sample64) {
   if (!s_smart_light) return 0;
 
   int lit_path = 0;
 
-  // L1 second difference for Path B Stage 3 hand-tremor & dead-still veto
-  int d2 = 0;
-  if (s_accel_has_prev2) {
-    d2 = abs((int)x - 2 * (int)s_prev_x + (int)s_prev2_x) +
-         abs((int)y - 2 * (int)s_prev_y + (int)s_prev2_y) +
-         abs((int)z - 2 * (int)s_prev_z + (int)s_prev2_z);
-  }
-
-  // ---- Path A: 2-sample FIR crisp track + post-entry gait hold + stride-canceling early-exit (v0.1.30) ----
-  s_pa_ticks++;
-  diag_raw_push(x, y, z);
-  // 2-sample FIR average cancels 25-50 Hz road buzz with zero exponential tail lag.
-  int32_t pa_fx = ((int32_t)x + (int32_t)s_prev_x) / 2;
-  int32_t pa_fy = ((int32_t)y + (int32_t)s_prev_y) / 2;
-  int32_t pa_fz = ((int32_t)z + (int32_t)s_prev_z) / 2;
-  if (!s_pa_has_ema) {
-    s_pa_ex = (double)x; s_pa_ey = (double)y; s_pa_ez = (double)z;
-    s_pa_has_ema = true;
-  } else {
-    s_pa_ex = WRA_EMA_ALPHA * (double)x + (1.0 - WRA_EMA_ALPHA) * s_pa_ex;
-    s_pa_ey = WRA_EMA_ALPHA * (double)y + (1.0 - WRA_EMA_ALPHA) * s_pa_ey;
-    s_pa_ez = WRA_EMA_ALPHA * (double)z + (1.0 - WRA_EMA_ALPHA) * s_pa_ez;
-  }
-  s_pa_ring_x[s_pa_ring_idx] = (int16_t)round_i(s_pa_ex);
-  s_pa_ring_y[s_pa_ring_idx] = (int16_t)round_i(s_pa_ey);
-  s_pa_ring_z[s_pa_ring_idx] = (int16_t)round_i(s_pa_ez);
-  s_pa_ring_idx = (s_pa_ring_idx + 1) % WRA_SETTLED_RING;
-  if (s_pa_ring_n < WRA_SETTLED_RING) s_pa_ring_n++;
-
-  double pa_cos = vec_cos_angle(pa_fx, pa_fy, pa_fz, WRA_STD_X, WRA_STD_Y, WRA_STD_Z);
-  if (s_pa_confirm > 0) {
-    // Compute max EMA displacement across last 160 ms (WRA_CRISP_WIN=9) relative to window start
-    int max_disp_x10 = 999;
-    if (s_pa_ring_n >= WRA_CRISP_WIN) {
-      int base = (s_pa_ring_idx - WRA_CRISP_WIN + WRA_SETTLED_RING) % WRA_SETTLED_RING;
-      double bx = (double)s_pa_ring_x[base], by = (double)s_pa_ring_y[base], bz = (double)s_pa_ring_z[base];
-      max_disp_x10 = 0;
-      for (int k = 1; k < WRA_CRISP_WIN; k++) {
-        int j = (base + k) % WRA_SETTLED_RING;
-        int d10 = vec_angle_x10_d(bx, by, bz,
-                                  (double)s_pa_ring_x[j], (double)s_pa_ring_y[j], (double)s_pa_ring_z[j]);
-        if (d10 > max_disp_x10) max_disp_x10 = d10;
-      }
-    }
-    // Confirmation window: allow brief (<= 200 ms) rim-bounce grace while still > exit_cos;
-    // dropping past exit_cos or exceeding grace fires transit veto immediately.
-    if (pa_cos < wra_confirm_cos()) {
-      s_pa_conf_grace++;
-      if (pa_cos <= wra_exit_cos() || s_pa_conf_grace > WRA_CONFIRM_GRACE_N) {
-        int conf_n = s_pa_confirm;
-        s_pa_confirm = 0;
-        s_pa_conf_grace = 0;
-        s_pa_settle = 0;
-        s_pa_in_cone = false;
-        pa_reset_attempt_diag();
-        s_pa_armed = (pa_cos <= wra_exit_cos());
-        diag_record_veto(0, DIAG_VETO_TRANSIT, x, y, z, 0);
-        APP_LOG(APP_LOG_LEVEL_INFO,
-                "SOLUNAR_LIGHT path_a_transit_veto sens=%d n=%d disp10=%d x=%d y=%d z=%d",
-                s_raise_sens, conf_n, max_disp_x10, (int)x, (int)y, (int)z);
-      }
-    } else {
-      s_pa_conf_grace = 0;
-      int conf_elapsed = s_pa_confirm;
-      s_pa_confirm++;
-      bool early_crisp = (conf_elapsed >= WRA_CONFIRM_MIN_N) &&
-                         (s_pa_ring_n >= WRA_CRISP_WIN) &&
-                         (max_disp_x10 < WRA_SETTLED_MAX_X10);
-      bool early_gait = false;
-      int gait_disp_x10 = 999;
-      if (!early_crisp && conf_elapsed >= WRA_GAIT_CONF_MIN) {
-        // v0.1.31 R2b dual-window stride-canceling overlapping means ({360 ms, 480 ms}, each shifted 120 ms):
-        // 360 ms (18+6=24 samples) flushes pre-raise M1 transient 120 ms earlier & fits faster cadences;
-        // 480 ms (24+6=30 samples) cancels ~2 Hz stride. Both enforce <2.5 deg total & <=0.9 deg outward radial.
-        static const int k_stride_wins[2] = { 18, 24 };
-        const int shift_n = 6; // 120 ms shift
-        for (int wi = 0; wi < 2 && !early_gait; wi++) {
-          int stride_n = k_stride_wins[wi];
-          int need_n = stride_n + shift_n;
-          if (s_pa_ring_n < need_n) continue;
-          int32_t m1x = 0, m1y = 0, m1z = 0, m2x = 0, m2y = 0, m2z = 0;
-          for (int k = 0; k < stride_n; k++) {
-            int j1 = (s_pa_ring_idx - need_n + k + WRA_SETTLED_RING) % WRA_SETTLED_RING;
-            int j2 = (s_pa_ring_idx - stride_n + k + WRA_SETTLED_RING) % WRA_SETTLED_RING;
-            m1x += s_pa_ring_x[j1]; m1y += s_pa_ring_y[j1]; m1z += s_pa_ring_z[j1];
-            m2x += s_pa_ring_x[j2]; m2y += s_pa_ring_y[j2]; m2z += s_pa_ring_z[j2];
-          }
-          m1x /= stride_n; m1y /= stride_n; m1z /= stride_n;
-          m2x /= stride_n; m2y /= stride_n; m2z /= stride_n;
-          if (vec_cos_angle(m1x, m1y, m1z, WRA_STD_X, WRA_STD_Y, WRA_STD_Z) >= wra_enter_cos() &&
-              vec_cos_angle(m2x, m2y, m2z, WRA_STD_X, WRA_STD_Y, WRA_STD_Z) >= wra_enter_cos()) {
-            int gd = vec_angle_x10_d((double)m1x, (double)m1y, (double)m1z,
-                                     (double)m2x, (double)m2y, (double)m2z);
-            int rad_m1 = vec_angle_x10_d((double)m1x, (double)m1y, (double)m1z,
-                                         (double)WRA_STD_X, (double)WRA_STD_Y, (double)WRA_STD_Z);
-            int rad_m2 = vec_angle_x10_d((double)m2x, (double)m2y, (double)m2z,
-                                         (double)WRA_STD_X, (double)WRA_STD_Y, (double)WRA_STD_Z);
-            if (gd < WRA_GAIT_MEAN_X10 && (rad_m2 - rad_m1) <= WRA_GAIT_RAD_STRIDE_X10) {
-              gait_disp_x10 = gd;
-              early_gait = true;
-            }
-          }
-        }
-      }
-      bool full_ok = (conf_elapsed >= wra_confirm_samples());
-      if (early_crisp || early_gait || full_ok) {
-        // v0.1.30 review amendment Item 2: re-check pa_cos >= enter_cos at fire moment
-        // (closes 29->38 deg rim-grace tunnel for >=45 deg/s descent / slow lowering).
-        // v0.1.33 D1: also require pa_fy <= 0 at fire (lying y>0 rim poses blocked)
-        if (pa_cos < wra_enter_cos() || pa_fy > WRA_MAX_Y_MG) {
-          if (conf_elapsed >= wra_confirm_samples() + WRA_CONFIRM_GRACE_N) {
-            int conf_n = conf_elapsed;
-            s_pa_confirm = 0;
-            s_pa_conf_grace = 0;
-            s_pa_settle = 0;
-            s_pa_in_cone = false;
-            pa_reset_attempt_diag();
-            s_pa_armed = false;
-            diag_record_veto(0, DIAG_VETO_TRANSIT, x, y, z, 0);
-            APP_LOG(APP_LOG_LEVEL_INFO,
-                    "SOLUNAR_LIGHT path_a_transit_veto sens=%d n=%d disp10=%d x=%d y=%d z=%d",
-                    s_raise_sens, conf_n, max_disp_x10, (int)x, (int)y, (int)z);
-          }
-        } else {
-        uint64_t total_ms = (sample64 >= s_pa_anchor_ms) ? (sample64 - s_pa_anchor_ms) : 0;
-        uint64_t entry_ms = (sample64 >= s_pa_entry_ms) ? (sample64 - s_pa_entry_ms) : 0;
-        int early_mode = early_crisp ? 1 : (early_gait ? 2 : 0);
-        int report_d10 = early_gait ? gait_disp_x10 : max_disp_x10;
-        uint32_t real_ems = s_pa_has_first_entry ? ((s_pa_ticks - s_pa_first_entry_tick) * 20U) : 0U;
-        if (real_ems > 65535U) real_ems = 65535U;
-        s_pa_trig_snap.valid = 1;
-        s_pa_trig_snap.ems = (uint16_t)real_ems;
-        s_pa_trig_snap.re_drift = s_pa_re_drift;
-        s_pa_trig_snap.re_adev = s_pa_re_adev;
-        s_pa_trig_snap.re_both = s_pa_re_both;
-        s_pa_trig_snap.hold_dip = s_pa_hold_dip_tot;
-        s_pa_trig_snap.gait_hold = s_pa_gait_hold_hit;
-        s_pa_trig_snap.early = (uint8_t)early_mode;
-        s_pa_trig_snap.conf = (uint8_t)(conf_elapsed > 255 ? 255 : conf_elapsed);
-        uint8_t log_rd = s_pa_re_drift, log_ra = s_pa_re_adev, log_rb = s_pa_re_both;
-        uint8_t log_dip = s_pa_hold_dip_tot, log_gh = s_pa_gait_hold_hit;
-        s_pa_confirm = 0;
-        s_pa_conf_grace = 0;
-        s_pa_settle = 0;
-        s_pa_in_cone = false;
-        s_pa_armed = false;
-        // v0.1.33 D1/A2: P5 cross-path return-to-rest veto with return-leg signature on
-        // lying Normal/Aggressive Path A (R4b untouched; main baseline included; hanging
-        // anchors excluded; real raises exempt via >=10 deg apex-end gap):
-        if (s_raise_sens > 0 &&
-            rb_a_return_veto((double)pa_fx, (double)pa_fy, (double)pa_fz)) {
-          s_pa_trig_snap.valid = 0;
-          pa_reset_attempt_diag();
-          diag_record_veto(0, DIAG_VETO_REST, x, y, z, 0);
-          APP_LOG(APP_LOG_LEVEL_INFO,
-                  "SOLUNAR_LIGHT path_a_rest_veto sens=%d x=%d y=%d z=%d",
-                  s_raise_sens, (int)x, (int)y, (int)z);
-        } else if (try_fire_smart_light(0, sample64, x, y, z, (int)(pa_cos * 1000.0))) {
-          lit_path = 1;
-          APP_LOG(APP_LOG_LEVEL_INFO,
-                  "SOLUNAR_LIGHT path_a_delay ms=%lu ems=%lu hold=%d conf=%d early=%d disp10=%d",
-                  (unsigned long)total_ms, (unsigned long)entry_ms,
-                  wra_settle_samples(), conf_elapsed, early_mode, report_d10);
-          APP_LOG(APP_LOG_LEVEL_INFO,
-                  "SOLUNAR_LIGHT path_a_diag rms=%lu rd=%u ra=%u rb=%u dip=%u gh=%u",
-                  (unsigned long)real_ems, (unsigned)log_rd, (unsigned)log_ra,
-                  (unsigned)log_rb, (unsigned)log_dip, (unsigned)log_gh);
-        } else {
-          s_pa_trig_snap.valid = 0;
-          pa_reset_attempt_diag();
-        }
-        }
-      }
-    }
-  } else if (pa_cos <= wra_exit_cos()) {
-    s_pa_armed = true;
-    s_pa_settle = 0;
-    s_pa_in_cone = false;
-    pa_reset_attempt_diag();
-  } else if (s_pa_armed && pa_fy <= WRA_MAX_Y_MG &&
-             (pa_cos >= wra_enter_cos() ||
-             (s_pa_settle > 0 && s_pa_hold_dip < WRA_HOLD_DIP_GRACE_N && pa_cos >= wra_confirm_cos()))) {
-    // v0.1.33 D1: cone entry/continuation also requires pa_fy <= 0 (y>0 rim poses blocked)
-    s_pa_hold_dip = 0;
-    if (!s_pa_in_cone) {
-      s_pa_in_cone = true;
-      s_pa_entry_ms = sample64;
-      s_pa_post_idx = 0;
-      s_pa_post_n = 0;
-      if (!s_pa_has_first_entry) {
-        s_pa_has_first_entry = true;
-        s_pa_first_entry_tick = s_pa_ticks;
-      }
-      diag_raw_trigger_capture();
-    }
-    s_pa_post_x[s_pa_post_idx] = x;
-    s_pa_post_y[s_pa_post_idx] = y;
-    s_pa_post_z[s_pa_post_idx] = z;
-    s_pa_post_idx = (s_pa_post_idx + 1) % WRA_GAIT_HOLD_MIN_N;
-    if (s_pa_post_n < WRA_GAIT_HOLD_MIN_N) s_pa_post_n++;
-
-    if (s_pa_settle == 0) {
-      s_pa_rx = (int16_t)pa_fx; s_pa_ry = (int16_t)pa_fy; s_pa_rz = (int16_t)pa_fz;
-      s_pa_anchor_ms = sample64;
-      s_pa_settle = 1;
-    } else {
-      int adev = abs((int)pa_fx - (int)s_pa_rx) +
-                 abs((int)pa_fy - (int)s_pa_ry) +
-                 abs((int)pa_fz - (int)s_pa_rz);
-      double drift_cos = vec_cos_angle(s_pa_rx, s_pa_ry, s_pa_rz, pa_fx, pa_fy, pa_fz);
-      bool bad_drift = (drift_cos < WRA_HOLD_DRIFT_COS);
-      bool bad_adev = (adev > WRA_SETTLE_DEV);
-      if (bad_drift || bad_adev) {
-        if (bad_drift && bad_adev) { if (s_pa_re_both < 255) s_pa_re_both++; }
-        else if (bad_adev) { if (s_pa_re_adev < 255) s_pa_re_adev++; }
-        else { if (s_pa_re_drift < 255) s_pa_re_drift++; }
-        // v0.1.30 PROP_1_POST_MEAN gait track: 3 x 100 ms post-entry non-monotonic/net-drift check
-        bool gait_promoted = false;
-        if (s_pa_post_n >= WRA_GAIT_HOLD_MIN_N) {
-          int32_t ax = 0, ay = 0, az = 0, bx = 0, by = 0, bz = 0, cx = 0, cy = 0, cz = 0;
-          int32_t sx = 0, sy = 0, sz = 0;
-          for (int k = 0; k < WRA_GAIT_HOLD_MIN_N; k++) {
-            int j = (s_pa_post_idx + k) % WRA_GAIT_HOLD_MIN_N;
-            int16_t px = s_pa_post_x[j], py = s_pa_post_y[j], pz = s_pa_post_z[j];
-            sx += px; sy += py; sz += pz;
-            if (k < 5) { ax += px; ay += py; az += pz; }
-            if (k >= 5 && k < 10) { bx += px; by += py; bz += pz; }
-            if (k >= 9) { cx += px; cy += py; cz += pz; }
-          }
-          double mAx = ax / 5.0, mAy = ay / 5.0, mAz = az / 5.0;
-          double mBx = bx / 5.0, mBy = by / 5.0, mBz = bz / 5.0;
-          double mCx = cx / 5.0, mCy = cy / 5.0, mCz = cz / 5.0;
-          double abx = mBx - mAx, aby = mBy - mAy, abz = mBz - mAz;
-          double bcx = mCx - mBx, bcy = mCy - mBy, bcz = mCz - mBz;
-          double dot_ab_bc = abx * bcx + aby * bcy + abz * bcz;
-          int ang_ac = vec_angle_x10_d(mAx, mAy, mAz, mCx, mCy, mCz);
-          // v0.1.30 review amendment Item 1: radial outward trend angle(mC, V_std) - angle(mA, V_std) <= 1.4 deg (<= 7.8 deg/s)
-          int rad_a = vec_angle_x10_d(mAx, mAy, mAz, (double)WRA_STD_X, (double)WRA_STD_Y, (double)WRA_STD_Z);
-          int rad_c = vec_angle_x10_d(mCx, mCy, mCz, (double)WRA_STD_X, (double)WRA_STD_Y, (double)WRA_STD_Z);
-          if (vec_cos_angle(sx / WRA_GAIT_HOLD_MIN_N, sy / WRA_GAIT_HOLD_MIN_N, sz / WRA_GAIT_HOLD_MIN_N,
-                            WRA_STD_X, WRA_STD_Y, WRA_STD_Z) >= wra_enter_cos() &&
-              (dot_ab_bc <= 0.0 || ang_ac < WRA_GAIT_HOLD_NET_X10) &&
-              (rad_c - rad_a) <= WRA_GAIT_RAD_T2_X10) {
-            s_pa_settle = 0;
-            s_pa_confirm = 1;
-            s_pa_conf_grace = 0;
-            s_pa_hold_dip = 0;
-            s_pa_post_n = 0;
-            s_pa_gait_hold_hit = 1;
-            gait_promoted = true;
-          }
-        }
-        if (!gait_promoted) {
-          // Still moving on crisp FIR track and gait track not yet satisfied: re-anchor crisp hold
-          s_pa_rx = (int16_t)pa_fx; s_pa_ry = (int16_t)pa_fy; s_pa_rz = (int16_t)pa_fz;
-          s_pa_anchor_ms = sample64;
-          s_pa_settle = 1;
-        }
-      } else if (++s_pa_settle >= wra_settle_samples()) {
-        // Crisp FIR hold satisfied -> enter confirmation window
-        s_pa_settle = 0;
-        s_pa_confirm = 1;
-        s_pa_conf_grace = 0;
-        s_pa_hold_dip = 0;
-        s_pa_post_n = 0;
-      }
-    }
-  } else {
-    // v0.1.31 C2 hold rim-dip resilience (only while > exit_cos):
-    // <= 200 ms (10 ticks): pure freeze; 200-400 ms (11..20 ticks): clear post_n (Kimi watch-item A)
-    // + soft settle decay (-2/tick down to 0, preventing <8 deg/s outward-creep ratcheting, Kimi watch-item B);
-    // > 400 ms or <= exit_cos or settle decayed to 0: hard reset.
-    if (s_pa_settle > 0 && pa_cos > wra_exit_cos() && s_pa_hold_dip < WRA_HOLD_DIP_DECAY_N) {
-      if (s_pa_hold_dip >= WRA_HOLD_DIP_GRACE_N) {
-        s_pa_post_n = 0; // avoid stitching post_buf across >200 ms dip
-        if (s_pa_settle > 2) {
-          s_pa_settle -= 2;
-        } else {
-          s_pa_settle = 0;
-          s_pa_in_cone = false;
-          s_pa_hold_dip = 0;
-        }
-      }
-      if (s_pa_settle > 0) {
-        s_pa_hold_dip++;
-        if (s_pa_hold_dip_tot < 255) s_pa_hold_dip_tot++;
-      }
-    } else {
-      s_pa_settle = 0;                         // hysteresis band or dip cap exhausted: reset hold
-      s_pa_in_cone = false;
-      s_pa_hold_dip = 0;
-      s_pa_post_n = 0;
-    }
-  }
-
-  // ---- Path B: relative rotation vs still-window-refreshed baseline + 3-stage confirmation (v0.1.32) ----
-  // Disabled entirely in Conservative mode (Path A only; lying down stays dark).
-  if (s_raise_sens == 0) {
-    // conservative: Path B off
-  } else {
-    // v0.1.33 D3/A5: pose EMA ring + current clock (idle-move dynamics, settle-verify)
-    s_rb_cur_ms = sample64;
-    rb_pose_ring_push(pa_fx, pa_fy, pa_fz);
-    // Clear post-fire hold latch once wrist leaves trigger pose (>=35 deg), exits VIEW_ZONE_B
-    // (with hysteresis), or returns within <=10 deg of resting anchor (60 ms debounce).
-    if (s_rb_post_fire_hold) {
-      bool left_pose =
-        (s_rb_has_last_trig && vec_cos_angle(s_rb_last_tx, s_rb_last_ty, s_rb_last_tz, x, y, z) < wrb_raise_cos()) ||
-        (z > WRB_VIEW_EXIT_Z || y > WRB_VIEW_EXIT_Y) ||
-        (s_rb_valid && vec_angle_x10_d((double)s_rb_bx, (double)s_rb_by, (double)s_rb_bz,
-                                       (double)pa_fx, (double)pa_fy, (double)pa_fz) <= 100);
-      if (left_pose) {
-        if (++s_rb_post_fire_away >= GAZE_POSE_DEBOUNCE) {
-          s_rb_post_fire_hold = false;
-          s_rb_post_fire_away = 0;
-        }
-      } else {
-        s_rb_post_fire_away = 0;
-      }
-    }
-
-  if (s_rb_stage == RB_STAGE_IDLE) {
-    // v0.1.33 D3: dynamic idle-move replaces the static >= 6 deg S0 lock (17:29 stale-anchor
-    // dead loop: a static pose offset from a stale anchor both blocked refill AND re-fired
-    // Stage 1 forever). Refill requires true stillness (< 2.5 deg/400 ms); Stage 1 requires
-    // real movement (wj > 150 mg OR >= 4.0 deg/400 ms).
-    int idle_move = rb_idle_move_x10();
-    bool idle_still = (wj <= WRB_STILL_JERK_MG) && (idle_move < (int)WRB_IDLE_STILL_X10);
-    bool dyn_move = (wj > WRB_STILL_JERK_MG) || (idle_move >= (int)WRB_IDLE_MOVE_X10);
-    if (idle_still) {
-      // v0.1.32 P0b + v0.1.33 D2: dual-manifold refill (2-sample FIR reduces chest heartbeat/MEMS noise;
-      // writes start-of-window wx/wy/wz on exact threshold tick to prevent baseline creep).
-      bool in_vz = rb_in_view_manifold((double)pa_fx, (double)pa_fy, (double)pa_fz);
-      bool near_last = s_rb_has_last_trig &&
-                       (vec_angle_x10_d((double)s_rb_last_tx, (double)s_rb_last_ty, (double)s_rb_last_tz,
-                                        (double)pa_fx, (double)pa_fy, (double)pa_fz) < WRB_M2_VIEW_GUARD_X10);
-      if (!in_vz) {
-        // Outside manifold (includes chest y>+260 and side/bed/hanging z>-550): 160 ms fast refill
-        if (s_rb_still == 0) { s_rb_wx = (int16_t)pa_fx; s_rb_wy = (int16_t)pa_fy; s_rb_wz = (int16_t)pa_fz; }
-        int wdrift = abs((int)pa_fx - (int)s_rb_wx) +
-                     abs((int)pa_fy - (int)s_rb_wy) +
-                     abs((int)pa_fz - (int)s_rb_wz);
-        if (wdrift <= WRB_REFILL_DRIFT_MG) {
-          if (++s_rb_still == WRB_REFILL_SAMPLES) {
-            s_rb_bx = s_rb_wx; s_rb_by = s_rb_wy; s_rb_bz = s_rb_wz;
-            s_rb_valid = true;
-            rb_record_rest_anchor(s_rb_wx, s_rb_wy, s_rb_wz, sample64);
-          }
-        } else {
-          s_rb_still = 0;
-        }
-      } else if (!s_b_viewing && !s_rb_post_fire_hold && !near_last &&
-                 (s_last_light_ms == 0 || sample64 > s_last_light_ms + 3000ULL)) {
-        // Rest inside manifold: slower 2.0 s refill, never near last viewing pose
-        if (s_rb_still == 0) { s_rb_wx = (int16_t)pa_fx; s_rb_wy = (int16_t)pa_fy; s_rb_wz = (int16_t)pa_fz; }
-        int wdrift = abs((int)pa_fx - (int)s_rb_wx) +
-                     abs((int)pa_fy - (int)s_rb_wy) +
-                     abs((int)pa_fz - (int)s_rb_wz);
-        if (wdrift <= WRB_REFILL_DRIFT_MG) {
-          if (++s_rb_still == WRB_REFILL_SLOW_SAMPLES) {
-            s_rb_bx = s_rb_wx; s_rb_by = s_rb_wy; s_rb_bz = s_rb_wz;
-            s_rb_valid = true;
-            rb_record_rest_anchor(s_rb_wx, s_rb_wy, s_rb_wz, sample64);
-          }
-        } else {
-          s_rb_still = 0;
-        }
-      } else {
-        s_rb_still = 0;
-      }
-    } else if (dyn_move) {
-      s_rb_still = 0;
-      if (s_rb_valid && !s_rb_post_fire_hold) {
-        // Stage 1: rotation starts -> FREEZE the baseline right here
-        s_rb_stage = RB_STAGE_ROTATE;
-        s_rb_start_ms = sample64;
-        s_rb_ex = (double)x; s_rb_ey = (double)y; s_rb_ez = (double)z;
-        int th0 = vec_angle_x10_d(s_rb_ex, s_rb_ey, s_rb_ez,
-                                  (double)s_rb_bx, (double)s_rb_by, (double)s_rb_bz);
-        s_rb_max_deg_x10 = th0;
-        s_rb_rate_n = 0;
-        s_rb_peak_rate_x10 = 0;
-        s_rb_was_extended = false;
-        rb_update_rate(th0);
-      }
-    } else {
-      // hysteresis band (2.5..4.0 deg/400 ms): neither refill nor Stage 1; anchor held
-      s_rb_still = 0;
-    }
-  } else if (s_rb_stage == RB_STAGE_ROTATE) {
-    s_rb_tot_n++;
-    s_rb_ex = WRB_EMA_ALPHA * (double)x + (1.0 - WRB_EMA_ALPHA) * s_rb_ex;
-    s_rb_ey = WRB_EMA_ALPHA * (double)y + (1.0 - WRB_EMA_ALPHA) * s_rb_ey;
-    s_rb_ez = WRB_EMA_ALPHA * (double)z + (1.0 - WRB_EMA_ALPHA) * s_rb_ez;
-    int th_x10 = vec_angle_x10_d(s_rb_ex, s_rb_ey, s_rb_ez,
-                                 (double)s_rb_bx, (double)s_rb_by, (double)s_rb_bz);
-    if (th_x10 > s_rb_max_deg_x10) s_rb_max_deg_x10 = th_x10;
-    rb_update_rate(th_x10);
-    int raw_deg_x10 = vec_angle_x10_d((double)s_rb_bx, (double)s_rb_by, (double)s_rb_bz,
-                                      (double)x, (double)y, (double)z);
-    if (s_rb_tot_n > rb_ctx_st1_n()) {
-      int max_deg = (s_rb_max_deg_x10 + 5) / 10;
-      if (max_deg >= 10) {
-        rb_sync_diag_snap();
-        diag_upload_enqueue(DIAG_UP_VETO, 1, DIAG_VETO_ST1_EXP,
-                            (uint8_t)(max_deg > 180 ? 180 : max_deg), x, y, z);
-        diag_raw_trigger_capture();
-      }
-      rb_reset_confirm();
-      s_rb_still = 0;
-      // v0.1.33 D3: static re-anchor if truly stationary (kills stale-anchor expiry loops)
-      rb_static_reanchor_if_still(sample64);
-    } else if (raw_deg_x10 >= rb_ctx_raise_deg_x10()) {
-      // Stage 1 passed (contextual rotation reached) -> Stage 2: wait for EMA-smoothed angle plateau
-      s_rb_stage = RB_STAGE_WAIT_END;
-      s_rb_wait_n = 0;
-      s_rb_plat_idx = 0;
-      s_rb_plat_n = 0;
-      // Seed EMA at entry sample to avoid stale lag from fast pre-arrival motion
-      s_rb_ex = (double)x; s_rb_ey = (double)y; s_rb_ez = (double)z;
-      int entry_x10 = vec_angle_x10_d(s_rb_ex, s_rb_ey, s_rb_ez,
-                                      (double)s_rb_bx, (double)s_rb_by, (double)s_rb_bz);
-      if (entry_x10 > s_rb_max_deg_x10) s_rb_max_deg_x10 = entry_x10;
-      rb_update_rate(entry_x10);
-      s_rb_theta_x10[0] = (int16_t)entry_x10;
-      s_rb_plat_idx = 1 % WRB_PLATEAU_SAMPLES;
-      s_rb_plat_n = 1;
-      s_rb_prog_max_x10 = entry_x10;
-      s_rb_prog_n = 0;
-      diag_raw_trigger_capture();
-    }
-  } else if (s_rb_stage == RB_STAGE_WAIT_END) {
-    s_rb_tot_n++;
-    s_rb_ex = WRB_EMA_ALPHA * (double)x + (1.0 - WRB_EMA_ALPHA) * s_rb_ex;
-    s_rb_ey = WRB_EMA_ALPHA * (double)y + (1.0 - WRB_EMA_ALPHA) * s_rb_ey;
-    s_rb_ez = WRB_EMA_ALPHA * (double)z + (1.0 - WRB_EMA_ALPHA) * s_rb_ez;
-    int th_x10 = vec_angle_x10_d(s_rb_ex, s_rb_ey, s_rb_ez,
-                                 (double)s_rb_bx, (double)s_rb_by, (double)s_rb_bz);
-    if (th_x10 > s_rb_max_deg_x10) s_rb_max_deg_x10 = th_x10;
-    rb_update_rate(th_x10);
-    int raw_deg_x10 = vec_angle_x10_d((double)s_rb_bx, (double)s_rb_by, (double)s_rb_bz,
-                                      (double)x, (double)y, (double)z);
-
-    if (raw_deg_x10 < rb_ctx_raise_deg_x10()) {
-      // Dropped back inside angle threshold: resume Stage 1 if within contextual window
-      if (s_rb_tot_n > rb_ctx_st1_n()) {
-        int max_deg = (s_rb_max_deg_x10 + 5) / 10;
-        rb_sync_diag_snap();
-        diag_upload_enqueue(DIAG_UP_VETO, 1, DIAG_VETO_ST1_EXP,
-                            (uint8_t)(max_deg > 180 ? 180 : max_deg), x, y, z);
-        rb_reset_confirm();
-        s_rb_still = 0;
-        // v0.1.33 D3: static re-anchor if truly stationary
-        rb_static_reanchor_if_still(sample64);
-      } else {
-        s_rb_stage = RB_STAGE_ROTATE;
-      }
-    } else {
-      s_rb_wait_n++;
-      s_rb_theta_x10[s_rb_plat_idx] = (int16_t)th_x10;
-      s_rb_plat_idx = (s_rb_plat_idx + 1) % WRB_PLATEAU_SAMPLES;
-      if (s_rb_plat_n < WRB_PLATEAU_SAMPLES) s_rb_plat_n++;
-
-      bool plateau_ok = false;
-      int span_x10 = 999;
-      if (s_rb_plat_n >= WRB_PLATEAU_SAMPLES) {
-        int16_t tmin = s_rb_theta_x10[0], tmax = s_rb_theta_x10[0];
-        for (int k = 1; k < WRB_PLATEAU_SAMPLES; k++) {
-          if (s_rb_theta_x10[k] < tmin) tmin = s_rb_theta_x10[k];
-          if (s_rb_theta_x10[k] > tmax) tmax = s_rb_theta_x10[k];
-        }
-        span_x10 = (int)tmax - (int)tmin;
-        if (span_x10 < WRB_PLATEAU_MAX_X10) {
-          plateau_ok = true;
-        }
-        // v0.1.33 D5: track minimum 200 ms span of this attempt
-        if (s_rb_min_span_x10 == 0 || span_x10 < s_rb_min_span_x10) {
-          s_rb_min_span_x10 = span_x10;
-        }
-      }
-
-      if (plateau_ok) {
-        // Stage 2 plateau established (< 4.0 deg across 200 ms, v0.1.33 D4) -> Stage 2.5: 0.20 s settling gap
-        s_rb_stage = RB_STAGE_DELAY;
-        s_rb_motion_end_ms = sample64;
-        s_rb_px = s_rb_ex; s_rb_py = s_rb_ey; s_rb_pz = s_rb_ez;
-        s_rb_delay_n = 0;
-      } else {
-        // v0.1.33 D4: extension = monotonic progress OR converging (span < 8.0 deg = braking to hover).
-        // Never strangle a wrist that is braking mid-air just because rotation stopped growing.
-        if (th_x10 >= s_rb_prog_max_x10 + WRB_PROG_STEP_X10) {
-          s_rb_prog_max_x10 = th_x10;
-          s_rb_prog_n = s_rb_wait_n;
-        }
-        int stall_n = s_rb_wait_n - s_rb_prog_n;
-        bool chest = rb_is_chest_anchor();
-        int ext_cap = chest ? WRB_WAIT_EXT_CHEST_N : WRB_WAIT_EXT_BED_N;
-        int tot_cap = chest ? WRB_TOTAL_CAP_CHEST_N : WRB_TOTAL_CAP_BED_N;
-        int rate_floor = (s_rb_max_deg_x10 >= 450) ? WRB_RATE_FLOOR_LARGE_X10 : WRB_RATE_FLOOR_SMALL_X10;
-        bool allow_ext = (stall_n < WRB_PROG_STALL_N || span_x10 < 80) && (s_rb_tot_n <= tot_cap) &&
-                         (s_rb_peak_rate_x10 >= rate_floor);
-        if (s_rb_wait_n >= WRB_WAIT_TIMEOUT_N && allow_ext) {
-          s_rb_was_extended = true;
-        }
-        if (s_rb_wait_n >= ext_cap || (s_rb_wait_n >= WRB_WAIT_TIMEOUT_N && !allow_ext)) {
-          // Stage 2 timeout -> veto trigger; v0.1.32 P0a: keep s_rb_valid (do NOT disarm!)
-          int max_deg = (s_rb_max_deg_x10 + 5) / 10;
-          rb_sync_diag_snap();
-          rb_reset_confirm();
-          s_rb_still = 0;
-          diag_record_veto(1, DIAG_VETO_TIMEOUT, x, y, z, max_deg);
-          APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_LIGHT path_b_wait_timeout sens=%d deg=%d x=%d y=%d z=%d",
-                  s_raise_sens, max_deg, (int)x, (int)y, (int)z);
-        }
-      }
-    }
-  } else if (s_rb_stage == RB_STAGE_DELAY) {
-    // Stage 2.5 (v0.1.25 RTW): 0.20 s post-plateau gap so bed-landing rebound decays before Stage 3.
-    s_rb_ex = WRB_EMA_ALPHA * (double)x + (1.0 - WRB_EMA_ALPHA) * s_rb_ex;
-    s_rb_ey = WRB_EMA_ALPHA * (double)y + (1.0 - WRB_EMA_ALPHA) * s_rb_ey;
-    s_rb_ez = WRB_EMA_ALPHA * (double)z + (1.0 - WRB_EMA_ALPHA) * s_rb_ez;
-    int th_x10 = vec_angle_x10_d(s_rb_ex, s_rb_ey, s_rb_ez,
-                                 (double)s_rb_bx, (double)s_rb_by, (double)s_rb_bz);
-    if (th_x10 > s_rb_max_deg_x10) s_rb_max_deg_x10 = th_x10;
-
-    int drift_x10 = vec_angle_x10_d(s_rb_ex, s_rb_ey, s_rb_ez, s_rb_px, s_rb_py, s_rb_pz);
-    if (drift_x10 > WRB_DELAY_DRIFT_X10) {
-      rb_cancel_and_reanchor(sample64, drift_x10, "delay", x, y, z);
-    } else if (++s_rb_delay_n >= WRB_DELAY_SAMPLES) {
-      // 0.20 s settling gap complete -> open 0.40 s RTW Stage 3 confirmation window
-      s_rb_stage = RB_STAGE_CONFIRM;
-      s_rb_conf_n = 0;
-      s_rb_conf_sumsq = 0;
-    }
-  } else if (s_rb_stage == RB_STAGE_CONFIRM) {
-    // Stage 3 (v0.1.25 RTW + v0.1.32 P0a/P1/P2'/P5/M2): 0.40 s window.
-    s_rb_ex = WRB_EMA_ALPHA * (double)x + (1.0 - WRB_EMA_ALPHA) * s_rb_ex;
-    s_rb_ey = WRB_EMA_ALPHA * (double)y + (1.0 - WRB_EMA_ALPHA) * s_rb_ey;
-    s_rb_ez = WRB_EMA_ALPHA * (double)z + (1.0 - WRB_EMA_ALPHA) * s_rb_ez;
-    int th_x10 = vec_angle_x10_d(s_rb_ex, s_rb_ey, s_rb_ez,
-                                 (double)s_rb_bx, (double)s_rb_by, (double)s_rb_bz);
-    if (th_x10 > s_rb_max_deg_x10) s_rb_max_deg_x10 = th_x10;
-    int drift_x10 = vec_angle_x10_d(s_rb_ex, s_rb_ey, s_rb_ez, s_rb_px, s_rb_py, s_rb_pz);
-
-    if (drift_x10 > WRB_DELAY_DRIFT_X10) {
-      rb_cancel_and_reanchor(sample64, drift_x10, "confirm", x, y, z);
-    } else if (th_x10 < rb_ctx_raise_deg_x10()) {
-      // Smoothed angle dipped below contextual raise threshold mid-confirm: cancel & upload telemetry
-      rb_sync_diag_snap();
-      diag_upload_enqueue(DIAG_UP_VETO, 1, DIAG_VETO_CANCEL_TH, (uint8_t)(th_x10 / 10), x, y, z);
-      rb_reset_confirm();
-      s_rb_still = 0;
-      APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_LIGHT path_b_confirm_cancel sens=%d th10=%d",
-              s_raise_sens, th_x10);
-    } else if (s_accel_has_prev2) {
-      s_rb_conf_d2[s_rb_conf_n] = d2;
-      if (s_rb_conf_n >= WRB_CONFIRM_SKIP) {
-        s_rb_conf_sumsq += (int64_t)d2 * d2;
-      }
-      s_rb_conf_n++;
-
-      // Dead-still sub-slice veto: any 160 ms (8-sample) slice with RMS < 10 mg -> veto!
-      bool dead_veto = false;
-      int64_t slice_sumsq = 0;
-      if (s_rb_conf_n >= WRB_DEAD_SLICE_SAMPLES) {
-        for (int k = s_rb_conf_n - WRB_DEAD_SLICE_SAMPLES; k < s_rb_conf_n; k++) {
-          int32_t v = s_rb_conf_d2[k];
-          slice_sumsq += (int64_t)v * v;
-        }
-        int64_t dead_thresh = (int64_t)WRB_DEAD_SLICE_SAMPLES *
-                              WRB_DEAD_RMS_MG * WRB_DEAD_RMS_MG;
-        if (slice_sumsq < dead_thresh) {
-          dead_veto = true;
-        }
-      }
-
-      if (dead_veto) {
-        // Hand settled dead-still on bed/chest: veto trigger; v0.1.32 P0a keeps s_rb_valid.
-        // v0.1.33 A5: immediate rest-anchor refresh requires 800 ms settle verification
-        // (closes the single-motion 16-24 ms false-anchor blind spot of v0.1.32)
-        int n_seen = s_rb_conf_n;
-        int max_deg = (s_rb_max_deg_x10 + 5) / 10;
-        double end_ex = s_rb_ex, end_ey = s_rb_ey, end_ez = s_rb_ez;
-        bool still_outside = rb_pose_settle_ok() &&
-                             !rb_in_view_manifold(end_ex, end_ey, end_ez);
-        rb_sync_diag_snap();
-        rb_reset_confirm();
-        s_rb_still = 0;
-        diag_record_veto(1, DIAG_VETO_DEAD, x, y, z, max_deg);
-        if (still_outside) {
-          s_rb_bx = (int32_t)round_i(end_ex);
-          s_rb_by = (int32_t)round_i(end_ey);
-          s_rb_bz = (int32_t)round_i(end_ez);
-          s_rb_valid = true;
-          rb_record_rest_anchor((int16_t)s_rb_bx, (int16_t)s_rb_by, (int16_t)s_rb_bz, sample64);
-        }
-        APP_LOG(APP_LOG_LEVEL_INFO,
-                "SOLUNAR_LIGHT path_b_dead_veto sens=%d deg=%d n=%d slice_sumsq=%d",
-                s_raise_sens, max_deg, n_seen, (int)slice_sumsq);
-      } else if (s_rb_conf_n >= WRB_CONFIRM_SAMPLES) {
-        // Full 0.40 s window passed without dead-still slice: check tremor, speed, P2', P5
-        const int rms_n = WRB_CONFIRM_SAMPLES - WRB_CONFIRM_SKIP;
-        int64_t thresh = (int64_t)rms_n *
-                         WRB_TREMOR_RMS_MG * WRB_TREMOR_RMS_MG;
-        bool held = s_rb_conf_sumsq >= thresh;
-        int64_t sumsq_val = s_rb_conf_sumsq;
-        int max_deg = (s_rb_max_deg_x10 + 5) / 10;
-        int max_x10 = s_rb_max_deg_x10;
-        int end_th_x10 = th_x10;
-        int peak_rate = s_rb_peak_rate_x10;
-        bool was_ext = s_rb_was_extended;
-        bool chest_anch = rb_is_chest_anchor();
-        bool hang_anch = rb_is_hanging_anchor();
-        double end_ex = s_rb_ex, end_ey = s_rb_ey, end_ez = s_rb_ez;
-        uint64_t delay_ms = (sample64 >= s_rb_motion_end_ms) ? (sample64 - s_rb_motion_end_ms) : 0;
-        int32_t nx = x, ny = y, nz = z;
-        // v0.1.33 D2: dual manifold evaluation at end pose
-        int end_ang_v = vec_angle_x10_d(end_ex, end_ey, end_ez,
-                                        (double)WRA_STD_X, (double)WRA_STD_Y, (double)WRA_STD_Z);
-        bool m1_pose = (end_ez <= (double)WRB_CHEST_Z_MAX) && (end_ey <= (double)WRB_VIEW_Y_MAX);
-        bool m2_pose = (end_ey <= (double)WRB_M2_Y_MAX) &&
-                       (end_ez >= (double)WRB_CHEST_Z_MAX) && (end_ez <= (double)WRB_M2_Z_MAX) &&
-                       (fabs(end_ex) <= (double)WRB_M2_X_ABS);
-        bool side_sleep = (end_ex <= (double)WRB_SIDE_X_MIN) && (end_ez > (double)WRB_CHEST_Z_MAX);
-        bool in_manifold_pose = m1_pose || m2_pose;   // pose-only region (refill / refresh / near_last)
-        int ceil_x10 = hang_anch ? WRB_POSE_CEIL_HANG_X10 : WRB_POSE_CEIL_LYING_X10;
-        bool m1_ok = m1_pose && !side_sleep && (end_ang_v <= ceil_x10);
-        bool in_m2 = m2_pose && (max_x10 >= WRB_M2_MIN_ROT_X10);  // M2 fire needs >= 35 deg rotation
-        bool pose_ok = (m1_ok || in_m2) && !side_sleep;
-        int rate_floor = (max_x10 >= 450 || m2_pose) ? WRB_RATE_FLOOR_LARGE_X10 : WRB_RATE_FLOOR_SMALL_X10;
-        int near_rest_d = rb_nearest_rest_dist_x10(end_ex, end_ey, end_ez, false);
-        rb_sync_diag_snap();
-        rb_reset_confirm();
-        s_rb_still = 0;
-        if (!held) {
-          // Mild tremor below 25 mg RMS: veto; P0a keeps s_rb_valid; A5 settle-verify before refresh!
-          diag_record_veto(1, DIAG_VETO_LOW_RMS, (int16_t)nx, (int16_t)ny, (int16_t)nz, max_deg);
-          if (rb_pose_settle_ok() && !in_manifold_pose) {
-            s_rb_bx = (int32_t)round_i(end_ex);
-            s_rb_by = (int32_t)round_i(end_ey);
-            s_rb_bz = (int32_t)round_i(end_ez);
-            s_rb_valid = true;
-            rb_record_rest_anchor((int16_t)s_rb_bx, (int16_t)s_rb_by, (int16_t)s_rb_bz, sample64);
-          }
-          APP_LOG(APP_LOG_LEVEL_INFO,
-                  "SOLUNAR_LIGHT path_b_still_adopt sens=%d deg=%d sumsq=%d",
-                  s_raise_sens, max_deg, (int)sumsq_val);
-        } else if (peak_rate < rate_floor ||
-                   (was_ext && !chest_anch && max_deg < (WRB_EXT_MIN_DEG_X10 / 10))) {
-          // v0.1.33 A4 dual floor: large rotation >=45 deg (incl M2) 10 deg/s, else 14 deg/s
-          diag_record_veto(1, DIAG_VETO_SLOW, (int16_t)nx, (int16_t)ny, (int16_t)nz, max_deg);
-          // v0.1.33 D3: static re-anchor if truly stationary (breaks stale-anchor loops)
-          rb_static_reanchor_if_still(sample64);
-          APP_LOG(APP_LOG_LEVEL_INFO,
-                  "SOLUNAR_LIGHT path_b_slow_veto sens=%d deg=%d rate=%d floor=%d ext=%d",
-                  s_raise_sens, max_deg, peak_rate, rate_floor, was_ext ? 1 : 0);
-        } else if ((max_x10 - end_th_x10) > WRB_DROOP_GAP_X10) {
-          // v0.1.33 A3: peak-vs-end droop veto (e.g. 17:28:56 droop then hover)
-          diag_record_veto(1, DIAG_VETO_DROOP, (int16_t)nx, (int16_t)ny, (int16_t)nz, max_deg);
-          APP_LOG(APP_LOG_LEVEL_INFO,
-                  "SOLUNAR_LIGHT path_b_droop_veto sens=%d max10=%d end10=%d",
-                  s_raise_sens, max_x10, end_th_x10);
-        } else if (!pose_ok) {
-          // v0.1.33 D2: dual-manifold end-pose veto
-          // A5: refresh rest anchor only after 800 ms settle verification
-          diag_record_veto(1, DIAG_VETO_POSE, (int16_t)nx, (int16_t)ny, (int16_t)nz, max_deg);
-          if (!in_manifold_pose && rb_pose_settle_ok()) {
-            s_rb_bx = (int32_t)round_i(end_ex);
-            s_rb_by = (int32_t)round_i(end_ey);
-            s_rb_bz = (int32_t)round_i(end_ez);
-            s_rb_valid = true;
-            rb_record_rest_anchor((int16_t)s_rb_bx, (int16_t)s_rb_by, (int16_t)s_rb_bz, sample64);
-          }
-          APP_LOG(APP_LOG_LEVEL_INFO,
-                  "SOLUNAR_LIGHT path_b_pose_veto sens=%d deg=%d angV10=%d y=%d z=%d",
-                  s_raise_sens, max_deg, end_ang_v, (int)round_i(end_ey), (int)round_i(end_ez));
-        } else if (near_rest_d <= (int)WRB_REST_VETO_X10 &&
-                   (max_x10 - end_th_x10) >= (int)WRB_REST_RETURN_GAP_X10) {
-          // v0.1.33 D1/A2: return-to-rest veto (<= 20 deg of rest anchor ring OR main baseline)
-          // exempts real raises via return-leg signature (apex-end gap < 10 deg for completed raises)
-          diag_record_veto(1, DIAG_VETO_REST, (int16_t)nx, (int16_t)ny, (int16_t)nz, max_deg);
-          APP_LOG(APP_LOG_LEVEL_INFO,
-                  "SOLUNAR_LIGHT path_b_rest_veto sens=%d deg=%d near=%d gap10=%d",
-                  s_raise_sens, max_deg, near_rest_d, max_x10 - end_th_x10);
-        } else if (try_fire_smart_light(1, sample64, x, y, z, (int)sumsq_val)) {
-          s_b_viewing = true;
-          s_b_vx = nx; s_b_vy = ny; s_b_vz = nz;
-          s_b_away_cnt = 0;
-          s_last_view_ms = sample64;
-          sync_detail_auto_exit("path_b_view");
-          lit_path = 2;
-          APP_LOG(APP_LOG_LEVEL_INFO,
-                  "SOLUNAR_LIGHT path_b_confirm_delay ms=%lu deg=%d rate=%d angV10=%d",
-                  (unsigned long)delay_ms, max_deg, peak_rate, end_ang_v);
-        }
-      }
-    }
-  }
-
-  // ---- Path R (v0.1.35): faithful lucaboox/pebble-raise-to-wake rev 15 @ 25 Hz (2:1 decimation) ----
-  // Active in Normal (1) & Aggressive (2) only; Conservative (0) never enters this branch.
+  // ---- Path R (RTW rev 15): the ONLY raise engine @ 25 Hz (2:1 decimation) ----
   s_rtw_decim ^= 1;
-  if (s_rtw_decim == 0 && lit_path == 0) {
+  if (s_rtw_decim == 0) {
     s_rtw_clock_ms += RTW_SAMPLE_INTERVAL_MS;
     if (s_light_owned && s_rtw_clock_ms > s_light_owned_ms &&
         (s_rtw_clock_ms - s_light_owned_ms) > (uint64_t)RTW_INTERACTION_RELEASE_MS) {
       s_light_owned = false;
       rtw_detector_release_view(&s_rtw);
     }
-    bool ext_in_retain = false;
-    if (s_rtw.state == RTW_VIEWING) {
-      if (s_light_owned_path == 0) {
-        ext_in_retain = (pa_cos > wra_exit_cos());
-      } else if (s_light_owned_path == 1) {
-        ext_in_retain = s_b_viewing;
-      }
-    }
     RtwState prev_st = s_rtw.state;
-    RtwEvent rtw_ev = rtw_detector_update_ex(&s_rtw, x, y, z, s_rtw_clock_ms, false, ext_in_retain);
+    RtwEvent rtw_ev = rtw_detector_update_ex(&s_rtw, x, y, z, s_rtw_clock_ms, false, false);
     if (prev_st == RTW_ARMED && s_rtw.state == RTW_ROTATING) {
       s_rtw_attempt_vetoed = false;
     }
+    // RTW semantics: a pending delayed lower-off is cancelled the instant the pose
+    // returns to a viewing box.
+    if (s_lower_off_timer && rtw_detector_in_view(&s_rtw)) {
+      cancel_lower_off_timer("return_view");
+      rtw_detector_enter_viewing(&s_rtw, s_rtw_clock_ms);
+    }
     if (rtw_ev == RTW_EVENT_RAISE) {
-      s_pr_diag_snap.valid = 1;
-      s_pr_diag_snap.box = s_rtw.last_box;
-      s_pr_diag_snap.rot_mg = rtw_detector_rot_mg(&s_rtw);
-      s_pr_diag_snap.box_dist = rtw_detector_view_dist_mg(&s_rtw);
-      s_pr_diag_snap.v2r_ms = (uint16_t)(s_rtw.view_to_raise_ms > 65535U ? 65535U : s_rtw.view_to_raise_ms);
-      s_pr_diag_snap.rx = (int16_t)s_rtw.resting.x;
-      s_pr_diag_snap.ry = (int16_t)s_rtw.resting.y;
-      s_pr_diag_snap.rz = (int16_t)s_rtw.resting.z;
-      if (try_fire_smart_light(2, sample64, x, y, z, (int)s_pr_diag_snap.rot_mg)) {
-        lit_path = 3;
+      if (try_fire_smart_light(sample64, x, y, z)) {
+        lit_path = 1;
         s_last_view_ms = sample64;
         sync_detail_auto_exit("path_r_view");
       } else {
-        s_pr_diag_snap.valid = 0;
         rtw_detector_release_view(&s_rtw);
       }
     } else if (rtw_ev == RTW_EVENT_LOWERED) {
       sync_detail_auto_exit("path_r_away");
-      if (s_rtw.lowered_fully) {
-        uint64_t age_ms = (s_light_owned && s_rtw_clock_ms >= s_light_owned_ms)
+      if (s_rtw.lowered_fully && s_light_owned &&
+          (window_stack_get_top_window() == s_win) &&
+          s_lower_off_delay != LOWER_OFF_OFF) {
+        uint64_t age_ms = (s_rtw_clock_ms >= s_light_owned_ms)
                             ? (s_rtw_clock_ms - s_light_owned_ms) : 99999ULL;
-        const char *blk = NULL;
-        if (!s_lower_off) {
-          blk = "cfg_off";
-        } else if (window_stack_get_top_window() != s_win) {
-          blk = "not_main_win";
-        } else if (!s_light_owned || age_ms > (uint64_t)RTW_INTERACTION_RELEASE_MS) {
-          blk = "not_owned_or_expired";
-        } else if (s_has_interact && s_rtw_clock_ms >= s_last_interact_ms &&
-                   (s_rtw_clock_ms - s_last_interact_ms) < LOWER_OFF_INTERACT_GUARD_MS) {
-          blk = "recent_interact";
-        }
-        if (blk == NULL) {
-          uint8_t own_p = s_light_owned_path;
+        if (age_ms > (uint64_t)RTW_INTERACTION_RELEASE_MS) {
+          // ownership already released above
           s_light_owned = false;
-          light_enable(false);
-          s_pr_diag_snap.valid = 1;
-          s_pr_diag_snap.box = s_rtw.last_box;
-          s_pr_diag_snap.rot_mg = rtw_detector_rot_mg(&s_rtw);
-          s_pr_diag_snap.box_dist = rtw_detector_view_dist_mg(&s_rtw);
-          s_pr_diag_snap.v2r_ms = (uint16_t)(age_ms > 65535ULL ? 65535U : age_ms);
-          s_pr_diag_snap.rx = (int16_t)s_rtw.resting.x;
-          s_pr_diag_snap.ry = (int16_t)s_rtw.resting.y;
-          s_pr_diag_snap.rz = (int16_t)s_rtw.resting.z;
-          diag_upload_enqueue(DIAG_UP_LOWER_OFF, own_p, 0, 0, x, y, z);
+        } else if (!s_has_interact || s_rtw_clock_ms < s_last_interact_ms ||
+                   (s_rtw_clock_ms - s_last_interact_ms) >= LOWER_OFF_INTERACT_GUARD_MS) {
+          uint32_t delay_ms = lower_off_delay_ms(s_lower_off_delay);
+          if (delay_ms == 0) {
+            execute_lower_off(age_ms, 0, x, y, z);
+          } else if (!s_lower_off_timer) {
+            s_lo_pend_age_ms = age_ms;
+            s_lo_pend_delay_ms = delay_ms;
+            s_lo_pend_x = x; s_lo_pend_y = y; s_lo_pend_z = z;
+            s_lower_off_timer = app_timer_register(delay_ms, lower_off_delay_cb, NULL);
+            APP_LOG(APP_LOG_LEVEL_INFO,
+                    "SOLUNAR_LIGHT lower_off_pending delay_ms=%lu age_ms=%lu",
+                    (unsigned long)delay_ms, (unsigned long)age_ms);
+          }
+        } else {
           APP_LOG(APP_LOG_LEVEL_INFO,
-                  "SOLUNAR_LIGHT lower_off path=%c age_ms=%lu x=%d y=%d z=%d",
-                  diag_path_char(own_p), (unsigned long)age_ms, (int)x, (int)y, (int)z);
-        } else if (s_light_owned) {
-          APP_LOG(APP_LOG_LEVEL_INFO,
-                  "SOLUNAR_LIGHT lower_off_blocked reason=%s path=%c age_ms=%lu",
-                  blk, diag_path_char(s_light_owned_path), (unsigned long)age_ms);
-          s_light_owned = false;
+                  "SOLUNAR_LIGHT lower_off_blocked reason=recent_interact age_ms=%lu",
+                  (unsigned long)age_ms);
         }
-      } else {
+      } else if (!s_rtw.lowered_fully) {
         s_light_owned = false;
       }
     } else {
+      // Local veto telemetry (APP_LOG only; nothing leaves the watch).
       uint8_t v_code = DIAG_VETO_NONE;
       if (s_rtw.block_reason == RTW_BLOCK_TIMEOUT) {
         v_code = DIAG_VETO_RTW_TIMEOUT;
@@ -4835,25 +2874,16 @@ static int step_smart_raise_light(int16_t x, int16_t y, int16_t z,
         uint8_t box_id = rtw_detector_box_id(&s_rtw);
         uint16_t rot_mg = rtw_detector_rot_mg(&s_rtw);
         uint16_t dist_mg = rtw_detector_view_dist_mg(&s_rtw);
-        int rot_deg = vec_angle_x10_d((double)s_rtw.resting.x, (double)s_rtw.resting.y, (double)s_rtw.resting.z,
-                                      (double)s_rtw.gravity.x, (double)s_rtw.gravity.y, (double)s_rtw.gravity.z) / 10;
-        s_pr_diag_snap.valid = 1;
-        s_pr_diag_snap.box = box_id;
-        s_pr_diag_snap.rot_mg = rot_mg;
-        s_pr_diag_snap.box_dist = dist_mg;
-        s_pr_diag_snap.v2r_ms = 0;
-        s_pr_diag_snap.rx = (int16_t)s_rtw.resting.x;
-        s_pr_diag_snap.ry = (int16_t)s_rtw.resting.y;
-        s_pr_diag_snap.rz = (int16_t)s_rtw.resting.z;
+        int rot_deg = vec_angle_x10_d((double)s_rtw.resting.x, (double)s_rtw.resting.y,
+                                      (double)s_rtw.resting.z, (double)s_rtw.gravity.x,
+                                      (double)s_rtw.gravity.y, (double)s_rtw.gravity.z) / 10;
         s_rtw_last_veto_ms = s_rtw_clock_ms;
-        diag_record_veto(2, v_code, x, y, z, rot_deg);
         APP_LOG(APP_LOG_LEVEL_INFO,
-                "SOLUNAR_LIGHT path_r_veto reason=%s sens=%d box=%s rot_mg=%u dist_mg=%u deg=%d x=%d y=%d z=%d",
-                diag_veto_reason_str(v_code), s_raise_sens, rtw_box_name(box_id),
+                "SOLUNAR_LIGHT path_r_veto reason=%s mode=%d box=%s rot_mg=%u dist_mg=%u deg=%d x=%d y=%d z=%d",
+                diag_veto_reason_str(v_code), s_raise_mode, rtw_box_name(box_id),
                 (unsigned)rot_mg, (unsigned)dist_mg, rot_deg, (int)x, (int)y, (int)z);
       }
     }
-  }
   }
 
   return lit_path;
@@ -4992,7 +3022,6 @@ static bool step_bezel_candidate(int16_t x, int16_t y, int16_t z, int jerk, uint
       APP_LOG(APP_LOG_LEVEL_INFO,
               "SOLUNAR_GESTURE bezel_reject imp=%d pre=%d w=%d tail=%d cos1000=%d",
               imp_v, pre_v, width_v, tail_v, (int)(min_cos * 1000.0));
-      diag_upload_enqueue(DIAG_UP_TAP_REJECT, 0, DIAG_TAP_REJ_WAVEFORM, 0, 0, 0, 0);
       return false;
     }
 
@@ -5018,7 +3047,6 @@ static bool step_bezel_candidate(int16_t x, int16_t y, int16_t z, int jerk, uint
       APP_LOG(APP_LOG_LEVEL_INFO,
               "SOLUNAR_GESTURE bezel_reject_guard phase=pre gcos1000=%d deg=%d",
               (int)(g_pre_min * 1000.0), gdeg);
-      diag_upload_enqueue(DIAG_UP_TAP_REJECT, 0, DIAG_TAP_REJ_GUARDRAIL, (uint8_t)gdeg, 0, 0, 0);
       return false;
     }
 
@@ -5028,7 +3056,6 @@ static bool step_bezel_candidate(int16_t x, int16_t y, int16_t z, int jerk, uint
       s_bezel_cand.active = false;
       APP_LOG(APP_LOG_LEVEL_INFO,
               "SOLUNAR_GESTURE bezel_reject_guard phase=pre1s deg=%d", ldeg);
-      diag_upload_enqueue(DIAG_UP_TAP_REJECT, 0, DIAG_TAP_REJ_GUARDRAIL_LONG, (uint8_t)ldeg, 0, 0, 0);
       return false;
     }
 
@@ -5072,7 +3099,6 @@ static bool step_bezel_candidate(int16_t x, int16_t y, int16_t z, int jerk, uint
   if (tail_v > BEZEL_TAIL_MAX_JERK) {
     APP_LOG(APP_LOG_LEVEL_INFO,
             "SOLUNAR_GESTURE bezel_reject_tail tail=%d", tail_v);
-    diag_upload_enqueue(DIAG_UP_TAP_REJECT, 0, DIAG_TAP_REJ_WAVEFORM, 0, 0, 0, 0);
     return false;
   }
 
@@ -5082,7 +3108,6 @@ static bool step_bezel_candidate(int16_t x, int16_t y, int16_t z, int jerk, uint
     APP_LOG(APP_LOG_LEVEL_INFO,
             "SOLUNAR_GESTURE bezel_reject_guard phase=post gcos1000=%d deg=%d",
             (int)(g_post_min * 1000.0), gdeg);
-    diag_upload_enqueue(DIAG_UP_TAP_REJECT, 0, DIAG_TAP_REJ_GUARDRAIL, (uint8_t)gdeg, 0, 0, 0);
     return false;
   }
 
@@ -5095,7 +3120,6 @@ static bool step_bezel_candidate(int16_t x, int16_t y, int16_t z, int jerk, uint
     if (post_drift_deg > 255) post_drift_deg = 255;
     APP_LOG(APP_LOG_LEVEL_INFO,
             "SOLUNAR_GESTURE bezel_reject_guard phase=post_settle deg=%d", post_drift_deg);
-    diag_upload_enqueue(DIAG_UP_TAP_REJECT, 0, DIAG_TAP_REJ_GUARDRAIL_POST, (uint8_t)post_drift_deg, 0, 0, 0);
     return false;
   }
 
@@ -5115,12 +3139,9 @@ static void accel_data_handler(AccelData *data, uint32_t num_samples) {
       s_accel_has_prev2 = false;
       s_gaze_view_cnt = 0;
       s_gaze_away_cnt = 0;
-      s_b_away_cnt = 0;
       bezel_reset_state();
       smart_raise_reset();
-      if (s_raise_sens > 0) {
-        rtw_detector_on_vibrate(&s_rtw, s_rtw_clock_ms);
-      }
+      rtw_detector_on_vibrate(&s_rtw, s_rtw_clock_ms);
       continue;
     }
 
@@ -5152,22 +3173,6 @@ static void accel_data_handler(AccelData *data, uint32_t num_samples) {
       s_gaze_away_cnt = 0;
     }
 
-    // Track exit from Path B lying-down viewing pose (60 ms debounce; v0.1.32 hysteresis prevents HIST#2 deadlock)
-    if (s_b_viewing) {
-      bool b_left = (vec_cos_angle(s_b_vx, s_b_vy, s_b_vz, x, y, z) < wrb_raise_cos()) ||
-                    (z > WRB_VIEW_EXIT_Z || y > WRB_VIEW_EXIT_Y) ||
-                    (s_rb_valid && vec_angle_x10_d((double)s_rb_bx, (double)s_rb_by, (double)s_rb_bz,
-                                                   (double)x, (double)y, (double)z) <= 100);
-      if (b_left) {
-        if (++s_b_away_cnt >= GAZE_POSE_DEBOUNCE) {
-          s_b_viewing = false;
-          s_b_away_cnt = 0;
-          sync_detail_auto_exit("path_b_away");
-        }
-      } else {
-        s_b_away_cnt = 0;
-      }
-    }
     if (is_viewing_pose()) {
       s_last_view_ms = sample_ms;
     }
@@ -5198,9 +3203,9 @@ static void accel_data_handler(AccelData *data, uint32_t num_samples) {
         }
       }
 
-      // Dual-path Smart Raise Light (Suunto Core Like v0.9.28, never opens detail page);
-      // also counts as looking when lying down so animation wakes via 10 s window.
-      int lit_path = step_smart_raise_light(x, y, z, jerk, sample_ms);
+      // Raise to Wake (RTW engine, never opens detail page); a lit raise also counts
+      // as looking so the animation wakes via the 10 s interaction window.
+      int lit_path = step_smart_raise_light(x, y, z, sample_ms);
       if (lit_path > 0) {
         if (s_anim_mode == ANIM_MODE_LOOKING && window_stack_get_top_window() == s_win) {
           trigger_interact_window("smart_raise");
@@ -5232,22 +3237,6 @@ static void tap_supplement_cb(AccelAxisType axis, int32_t dir) {
 }
 
 static void apply_accel_subscription(void) {
-  bool want_accel = !s_in_deep_sleep;
-  if (!want_accel) {
-    if (s_accel_subscribed) {
-      accel_tap_service_unsubscribe();
-      accel_data_service_unsubscribe();
-      s_accel_subscribed = false;
-    }
-    s_gaze_viewing = false;
-    s_gaze_view_cnt = 0;
-    s_gaze_away_cnt = 0;
-    s_b_viewing = false;
-    s_b_away_cnt = 0;
-    sync_detail_auto_exit("deep_sleep");
-    freeze_animation("deep_sleep");
-    return;
-  }
   if (!s_accel_subscribed) {
     bezel_reset_state();
     smart_raise_reset();
@@ -5255,7 +3244,6 @@ static void apply_accel_subscription(void) {
     s_accel_has_prev2 = false;
     s_gaze_view_cnt = 0;
     s_gaze_away_cnt = 0;
-    s_b_away_cnt = 0;
     accel_service_set_sampling_rate(ACCEL_SAMPLING_50HZ);
     accel_data_service_subscribe(BEZEL_ACCEL_BATCH_SIZE, accel_data_handler);
     accel_tap_service_subscribe(tap_supplement_cb);
@@ -5263,42 +3251,6 @@ static void apply_accel_subscription(void) {
     sync_detail_auto_exit("accel_resume");
   }
 }
-
-#if defined(PBL_HEALTH)
-static void update_sleep_pause(void) {
-  HealthActivityMask act = health_service_peek_current_activities();
-  // diagnostics: sleep-session light counter (any Health sleep activity)
-  bool in_sleep = (act & (HealthActivitySleep | HealthActivityRestfulSleep)) != 0;
-  if (in_sleep && !s_diag_in_sleep) {
-    s_diag.sleep_cur = 0;
-    diag_save();
-  } else if (!in_sleep && s_diag_in_sleep) {
-    s_diag.sleep_last = s_diag.sleep_cur;
-    diag_save();
-  }
-  s_diag_in_sleep = in_sleep;
-  bool deep = s_sleep_pause && ((act & HealthActivityRestfulSleep) != 0);
-  if (deep != s_in_deep_sleep) {
-    s_in_deep_sleep = deep;
-    if (deep) {
-      s_diag.pause_start = (uint32_t)time(NULL);
-    } else {
-      s_diag.pause_end = (uint32_t)time(NULL);
-    }
-    diag_save();
-    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_SLEEP pause=%d act=%u",
-            s_in_deep_sleep ? 1 : 0, (unsigned)act);
-    apply_accel_subscription();
-  }
-}
-
-static void health_handler(HealthEventType event, void *context) {
-  (void)context;
-  if (event == HealthEventSleepUpdate || event == HealthEventSignificantUpdate) {
-    update_sleep_pause();
-  }
-}
-#endif
 
 /* ------------------------------------------------------------ messaging */
 
@@ -5351,73 +3303,55 @@ static void inbox(DictionaryIterator *it, void *ctx) {
     persist_write_int(PERSIST_SMART_LIGHT, s_smart_light ? 1 : 0);
     smart_raise_reset();
     if (!s_smart_light) {
-      s_b_viewing = false;
-      s_b_away_cnt = 0;
       sync_detail_auto_exit("cfg_smart_light");
     }
     APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_CFG set smart_light=%d", s_smart_light ? 1 : 0);
   }
-  if ((t = dict_find(it, MESSAGE_KEY_RaiseSensitivity))) {
-    s_raise_sens = normalize_raise_sens(parse_tuple_int(t, 0));
-    persist_write_int(PERSIST_RAISE_SENS, s_raise_sens);
+  if ((t = dict_find(it, MESSAGE_KEY_RaiseMode))) {
+    s_raise_mode = normalize_raise_mode(parse_tuple_int(t, RAISE_MODE_WITH_LYING));
+    persist_write_int(PERSIST_RAISE_MODE, s_raise_mode);
     smart_raise_reset();
-    if (s_raise_sens == 0) {
-      s_b_viewing = false;
-      s_b_away_cnt = 0;
+    if (s_raise_mode == RAISE_MODE_STAND_SIT) {
+      sync_detail_auto_exit("cfg_raise_mode");
+    }
+    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_CFG set raise_mode=%d", s_raise_mode);
+  } else if ((t = dict_find(it, MESSAGE_KEY_RaiseSensitivity))) {
+    // Legacy compatibility: Conservative (0) -> Stand/Sit (0); Normal (1) / Aggressive (2) -> With Lying (1)
+    int old_s = parse_tuple_int(t, 1);
+    s_raise_mode = (old_s == 0) ? RAISE_MODE_STAND_SIT : RAISE_MODE_WITH_LYING;
+    persist_write_int(PERSIST_RAISE_MODE, s_raise_mode);
+    smart_raise_reset();
+    if (s_raise_mode == RAISE_MODE_STAND_SIT) {
       sync_detail_auto_exit("cfg_raise_sens");
     }
-    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_CFG set raise_sens=%d", s_raise_sens);
+    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_CFG set raise_sens=%d->mode=%d", old_s, s_raise_mode);
   }
-  if ((t = dict_find(it, MESSAGE_KEY_SleepPause))) {
-    s_sleep_pause = parse_tuple_int(t, 1) != 0;
-    persist_write_int(PERSIST_SLEEP_PAUSE, s_sleep_pause ? 1 : 0);
-#if defined(PBL_HEALTH)
-    update_sleep_pause();
-#endif
-    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_CFG set sleep_pause=%d", s_sleep_pause ? 1 : 0);
+  if ((t = dict_find(it, MESSAGE_KEY_ViewAngle))) {
+    s_view_angle = normalize_view_angle(parse_tuple_int(t, RTW_VIEW_ANGLE_STANDARD));
+    persist_write_int(PERSIST_VIEW_ANGLE, s_view_angle);
+    rtw_detector_set_view_angle(&s_rtw, (unsigned)s_view_angle);
+    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_CFG set view_angle=%d y_max=%d",
+            s_view_angle, (int)RTW_VIEW_ANGLE_Y_MAX_MG(s_view_angle));
   }
-  if ((t = dict_find(it, MESSAGE_KEY_LowerOff))) {
-    s_lower_off = parse_tuple_int(t, 1) != 0;
-    persist_write_int(PERSIST_LOWER_OFF, s_lower_off ? 1 : 0);
-    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_CFG set lower_off=%d", s_lower_off ? 1 : 0);
-  }
-  if ((t = dict_find(it, MESSAGE_KEY_DiagUpload))) {
-    bool next_on = parse_tuple_int(t, 0) != 0;
-    if (next_on && !s_diag_upload) {
-      // Opening test mode resets counters and starts a new session (epoch sec)
-      diag_clear();
-      uint32_t sess = (uint32_t)time(NULL);
-      if (sess == 0) sess = 1;
-      s_diag_session = sess;
-      s_diag_upload = true;
-      diag_up_cancel_timer();
-      s_up_head = 0;
-      s_up_count = 0;
-      s_up_inflight = 0;
-      s_up_retries = 0;
-      diag_raw_reset();
-      persist_write_int(PERSIST_DIAG_UPLOAD, 1);
-      persist_write_int(PERSIST_DIAG_SESSION, (int32_t)s_diag_session);
-      APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_DIAG upload_mode on=1 session=%lu",
-              (unsigned long)s_diag_session);
-    } else if (!next_on && s_diag_upload) {
-      s_diag_upload = false;
-      diag_up_cancel_timer();
-      s_up_head = 0;
-      s_up_count = 0;
-      s_up_inflight = 0;
-      s_up_retries = 0;
-      diag_raw_reset();
-      persist_write_int(PERSIST_DIAG_UPLOAD, 0);
-      APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_DIAG upload_mode on=0");
+  if ((t = dict_find(it, MESSAGE_KEY_LowerOffDelay))) {
+    s_lower_off_delay = normalize_lower_off_delay(parse_tuple_int(t, LOWER_OFF_NOW));
+    persist_write_int(PERSIST_LOWER_OFF_DELAY, s_lower_off_delay);
+    if (s_lower_off_delay == LOWER_OFF_OFF) {
+      cancel_lower_off_timer("cfg_off");
     }
+    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_CFG set lower_off_delay=%d ms=%lu",
+            s_lower_off_delay, (unsigned long)lower_off_delay_ms(s_lower_off_delay));
+  } else if ((t = dict_find(it, MESSAGE_KEY_LowerOff))) {
+    bool lo = parse_tuple_int(t, 1) != 0;
+    s_lower_off_delay = lo ? LOWER_OFF_NOW : LOWER_OFF_OFF;
+    persist_write_int(PERSIST_LOWER_OFF_DELAY, s_lower_off_delay);
+    if (!lo) cancel_lower_off_timer("cfg_off");
+    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_CFG set lower_off=%d->delay=%d", lo ? 1 : 0, s_lower_off_delay);
   }
-  if ((t = dict_find(it, MESSAGE_KEY_DiagClear)) && parse_tuple_int(t, 0) != 0) {
-    diag_clear();
-    send_diag();
-  }
-  if (dict_find(it, MESSAGE_KEY_DiagRequest)) {
-    send_diag();
+  if ((t = dict_find(it, MESSAGE_KEY_QuietTime))) {
+    s_quiet_time = parse_tuple_int(t, 0) != 0;
+    persist_write_int(PERSIST_QUIET_TIME, s_quiet_time ? 1 : 0);
+    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_CFG set quiet_time=%d", s_quiet_time ? 1 : 0);
   }
   if ((t = dict_find(it, MESSAGE_KEY_Lang))) {
     if (t->type == TUPLE_CSTRING && t->length > 0) {
@@ -5553,31 +3487,45 @@ static void init(void) {
   if (persist_exists(PERSIST_SMART_LIGHT)) {
     s_smart_light = persist_read_int(PERSIST_SMART_LIGHT) != 0;
   }
-  if (persist_exists(PERSIST_RAISE_SENS)) {
-    s_raise_sens = normalize_raise_sens(persist_read_int(PERSIST_RAISE_SENS));
+  if (persist_exists(PERSIST_RAISE_MODE)) {
+    s_raise_mode = normalize_raise_mode(persist_read_int(PERSIST_RAISE_MODE));
+  } else if (persist_exists(PERSIST_RAISE_SENS)) {
+    // One-time legacy migration: Conservative (0) -> Stand/Sit (0); Normal (1) / Aggressive (2) -> With Lying (1)
+    int old_sens = persist_read_int(PERSIST_RAISE_SENS);
+    s_raise_mode = (old_sens == 0) ? RAISE_MODE_STAND_SIT : RAISE_MODE_WITH_LYING;
+    persist_write_int(PERSIST_RAISE_MODE, s_raise_mode);
+    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_CFG migrated raise_sens=%d->raise_mode=%d", old_sens, s_raise_mode);
+  } else {
+    s_raise_mode = RAISE_MODE_WITH_LYING;
   }
-  if (persist_exists(PERSIST_SLEEP_PAUSE)) {
-    s_sleep_pause = persist_read_int(PERSIST_SLEEP_PAUSE) != 0;
+  if (persist_exists(PERSIST_VIEW_ANGLE)) {
+    s_view_angle = normalize_view_angle(persist_read_int(PERSIST_VIEW_ANGLE));
   }
-  if (persist_exists(PERSIST_LOWER_OFF)) {
-    s_lower_off = persist_read_int(PERSIST_LOWER_OFF) != 0;
+  if (persist_exists(PERSIST_LOWER_OFF_DELAY)) {
+    s_lower_off_delay = normalize_lower_off_delay(persist_read_int(PERSIST_LOWER_OFF_DELAY));
+  } else if (persist_exists(PERSIST_LOWER_OFF)) {
+    bool old_lo = persist_read_int(PERSIST_LOWER_OFF) != 0;
+    s_lower_off_delay = old_lo ? LOWER_OFF_NOW : LOWER_OFF_OFF;
+    persist_write_int(PERSIST_LOWER_OFF_DELAY, s_lower_off_delay);
+    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_CFG migrated lower_off=%d->lower_off_delay=%d",
+            old_lo ? 1 : 0, s_lower_off_delay);
+  } else {
+    s_lower_off_delay = LOWER_OFF_NOW;
   }
-  diag_load();
-  if (persist_exists(PERSIST_DIAG_UPLOAD)) {
-    s_diag_upload = persist_read_int(PERSIST_DIAG_UPLOAD) != 0;
+  if (persist_exists(PERSIST_QUIET_TIME)) {
+    s_quiet_time = persist_read_int(PERSIST_QUIET_TIME) != 0;
   }
-  if (persist_exists(PERSIST_DIAG_SESSION)) {
-    s_diag_session = (uint32_t)persist_read_int(PERSIST_DIAG_SESSION);
-  }
-  if (s_diag_upload && s_diag_session == 0) {
-    s_diag_session = (uint32_t)time(NULL);
-    if (s_diag_session == 0) s_diag_session = 1;
-  }
+  // PERSIST_SLEEP_PAUSE (legacy key 10) intentionally NOT read: SleepPause retired in
+  // v0.1.36, RTW native behavior has no sleep handling.
+  // v0.1.36 RELEASE: PERSIST_DIAG_UPLOAD / PERSIST_DIAG_SESSION intentionally NOT read
+  // (diagnostic upload removed; a stale legacy flag can never re-enable it).
   if (persist_exists(PERSIST_LANG)) {
     s_lang = normalize_lang_id(persist_read_int(PERSIST_LANG));
   }
-  APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_CFG init smart_light=%d raise_sens=%d sleep_pause=%d lower_off=%d anim_mode=%d anim_dur=%d lang=%s",
-          s_smart_light ? 1 : 0, s_raise_sens, s_sleep_pause ? 1 : 0, s_lower_off ? 1 : 0, s_anim_mode, s_anim_duration_sec, WATCH_I18N[s_lang].code);
+  APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_CFG init smart_light=%d raise_mode=%d view_angle=%d lower_off_delay=%d quiet_time=%d",
+          s_smart_light ? 1 : 0, s_raise_mode, s_view_angle, s_lower_off_delay, s_quiet_time ? 1 : 0);
+  APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_CFG init2 anim_mode=%d anim_dur=%d lang=%s",
+          s_anim_mode, s_anim_duration_sec, WATCH_I18N[s_lang].code);
 
   s_win = window_create();
   window_set_window_handlers(s_win, (WindowHandlers){
@@ -5605,15 +3553,7 @@ static void init(void) {
 
   tick_timer_service_subscribe(MINUTE_UNIT, minute_tick_cb);
 
-  // Health deep-sleep monitor (initial peek BEFORE first accel subscription so
-  // launching/returning during deep sleep starts paused).
-#if defined(PBL_HEALTH)
-  if (health_service_events_subscribe(health_handler, NULL)) {
-    s_health_subscribed = true;
-  }
-  update_sleep_pause();
-#endif
-  // Always-on 50 Hz bezel-tap detector + gaze-driven animation & Smart Raise Light feed
+  // Always-on 50 Hz bezel-tap detector + gaze-driven animation & RTW raise engine feed
   apply_accel_subscription();
   app_focus_service_subscribe_handlers((AppFocusHandlers){
     .did_focus = on_app_focus,
@@ -5623,19 +3563,13 @@ static void init(void) {
 static void deinit(void) {
   stop_anim_timers();
   cancel_detail_exit_timer();
-  diag_up_cancel_timer();
+  cancel_lower_off_timer(NULL);
   app_focus_service_unsubscribe();
   if (s_accel_subscribed) {
     accel_tap_service_unsubscribe();
     accel_data_service_unsubscribe();
     s_accel_subscribed = false;
   }
-#if defined(PBL_HEALTH)
-  if (s_health_subscribed) {
-    health_service_events_unsubscribe();
-    s_health_subscribed = false;
-  }
-#endif
   tick_timer_service_unsubscribe();
   if (s_scene) { layer_destroy(s_scene); s_scene = NULL; }
   if (s_detail_layer) { layer_destroy(s_detail_layer); s_detail_layer = NULL; }

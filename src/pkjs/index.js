@@ -14,11 +14,8 @@
 
 'use strict';
 
-// ---- Private Diagnostic Test Mode Upload Config (NEVER publish to store) ----
-var DIAG_UPLOAD_URL = 'https://pro.3xui.tinypanel.de:8443/950f6abe089da334';
-var DIAG_UPLOAD_TOKEN = '010bd49e0e74cf3c3a737feb8e0ffd77be56544f167e1978';
-var DIAG_QUEUE_KEY = 'solunar-diag-upload-queue';
-var DIAG_QUEUE_MAX = 200;
+// v0.1.36 RELEASE: diagnostic upload AND the local diagnostics page permanently removed
+// (no endpoint/token/diag UI in the package; telemetry = watch-side APP_LOG only).
 
 var Clay = require('@rebble/clay');
 var sol = require('./solunar');
@@ -66,10 +63,30 @@ function migrateLegacyClaySettings() {
     if (!raw) return;
     var parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object') return;
+    var changed = false;
     if (parsed.AnimMode === undefined && parsed.AnimRate !== undefined) {
       parsed.AnimMode = (parsed.AnimRate === '0' || parsed.AnimRate === 0) ? '0' : '1';
       delete parsed.AnimRate;
       delete parsed.AnimTrigger;
+      changed = true;
+    }
+    // v0.1.36: migrate 3-tier RaiseSensitivity (0 Conservative / 1 Normal / 2 Aggressive)
+    // to 2-option scene RaiseMode (0 Standing & Sitting / 1 With Lying).
+    if (parsed.RaiseMode === undefined && parsed.RaiseSensitivity !== undefined) {
+      var oldS = String(parsed.RaiseSensitivity);
+      parsed.RaiseMode = (oldS === '0') ? '0' : '1';
+      delete parsed.RaiseSensitivity;
+      changed = true;
+    }
+    // v0.1.36: migrate v0.1.35 LowerOff toggle to 5-option LowerOffDelay select (0 Off / 1 Now).
+    if (parsed.LowerOffDelay === undefined && parsed.LowerOff !== undefined) {
+      var off = (parsed.LowerOff === false || parsed.LowerOff === 'false' ||
+                 parsed.LowerOff === 0 || parsed.LowerOff === '0');
+      parsed.LowerOffDelay = off ? '0' : '1';
+      delete parsed.LowerOff;
+      changed = true;
+    }
+    if (changed) {
       localStorage.setItem('clay-settings', JSON.stringify(parsed));
     }
   } catch (e) {
@@ -194,78 +211,48 @@ var clayConfig = [
         type: 'toggle',
         messageKey: 'SmartRaiseLight',
         label: '智能抬腕亮屏',
-        description: '仅当检测到真正抬腕看表时点亮背光（波形判别区分乱晃）；默认开启',
         defaultValue: true
       },
       {
         type: 'select',
-        messageKey: 'RaiseSensitivity',
-        label: '亮屏灵敏度',
-        description: '越激进越跟手，误亮越多',
-        defaultValue: '0',
+        messageKey: 'RaiseMode',
+        label: '抬腕模式',
+        defaultValue: '1',
         options: [
-          { label: '保守', value: '0' },
-          { label: '正常', value: '1' },
-          { label: '激进', value: '2' }
+          { label: '站坐', value: '0' },
+          { label: '站坐+躺姿', value: '1' }
         ]
       },
       {
-        type: 'text',
-        id: 'RaiseSensInfo0',
-        defaultValue: '保守：适合站立和坐着时使用；躺着不会亮，几乎不误亮。'
+        type: 'select',
+        messageKey: 'ViewAngle',
+        label: '观看角度',
+        defaultValue: '0',
+        options: [
+          { label: '标准', value: '0' },
+          { label: '偏低', value: '1' },
+          { label: '平放', value: '2' }
+        ]
       },
       {
-        type: 'text',
-        id: 'RaiseSensInfo1',
-        defaultValue: '正常：站、坐、躺都能亮，灵敏和误亮之间取平衡。'
-      },
-      {
-        type: 'text',
-        id: 'RaiseSensInfo2',
-        defaultValue: '激进：最跟手，轻微抬腕就亮；但走路摆臂等动作也更容易误亮。'
-      },
-      {
-        type: 'toggle',
-        messageKey: 'SleepPause',
-        label: '深睡暂停',
-        description: 'Pebble Health 判定深睡时停止抬腕采样，省电且不被翻身误亮；默认开启',
-        defaultValue: true
-      },
-      {
-        type: 'toggle',
-        messageKey: 'LowerOff',
-        label: '放下即灭 Lower-off',
-        defaultValue: true
-      }
-    ]
-  },
-  {
-    type: 'section',
-    items: [
-      {
-        type: 'heading',
-        id: 'SecDiag',
-        defaultValue: '诊断'
-      },
-      {
-        type: 'text',
-        id: 'DiagBody',
-        defaultValue: '…'
+        type: 'select',
+        messageKey: 'LowerOffDelay',
+        label: '放下熄灯',
+        defaultValue: '1',
+        options: [
+          { label: '关闭', value: '0' },
+          { label: '立即', value: '1' },
+          { label: '3 秒', value: '2' },
+          { label: '5 秒', value: '3' },
+          { label: '8 秒', value: '4' }
+        ]
       },
       {
         type: 'toggle',
-        messageKey: 'DiagUpload',
-        defaultValue: false,
-        label: '测试模式',
-        description: '打开即清零并开启新会话，实时上传诊断事件（仅私人测试）'
+        messageKey: 'QuietTime',
+        label: '勿扰时段不亮',
+        defaultValue: false
       },
-      {
-        type: 'toggle',
-        messageKey: 'DiagClear',
-        defaultValue: false,
-        label: '清除统计',
-        description: '打开并保存后清零；开关会自动复位'
-      }
     ]
   },
   {
@@ -316,119 +303,6 @@ function customClayFn() {
     return (typeof val === 'string' && val.length > 0) ? val : fb;
   }
 
-  // ---- v0.1.18 diagnostics rendering (verbatim Suunto v0.9.28 flow) ----
-  function diagDict() {
-    var all = clayConfig.meta && clayConfig.meta.userData && clayConfig.meta.userData.i18n;
-    var en = (all && all.en) || {};
-    var dict = (all && all[currentLang]) || en;
-    return { d: dict, en: en };
-  }
-
-  function dg(key) {
-    var s = diagDict();
-    return pick((s.d.diag || {})[key], (s.en.diag || {})[key]) || '';
-  }
-
-  function fmtDiagTs(sec) {
-    if (!sec) { return ''; }
-    var dt = new Date(sec * 1000);
-    function p(n) { return (n < 10 ? '0' : '') + n; }
-    return p(dt.getMonth() + 1) + '-' + p(dt.getDate()) + ' ' +
-           p(dt.getHours()) + ':' + p(dt.getMinutes());
-  }
-
-  function fmtDiagTsSec(sec) {
-    if (!sec) { return ''; }
-    var dt = new Date(sec * 1000);
-    function p(n) { return (n < 10 ? '0' : '') + n; }
-    return p(dt.getMonth() + 1) + '-' + p(dt.getDate()) + ' ' +
-           p(dt.getHours()) + ':' + p(dt.getMinutes()) + ':' + p(dt.getSeconds());
-  }
-
-  function fillT(tpl, map) {
-    var out = String(tpl || '');
-    Object.keys(map).forEach(function(k) {
-      out = out.split('{' + k + '}').join(String(map[k]));
-    });
-    return out;
-  }
-
-  function renderDiag() {
-    var item = clayConfig.getItemById('DiagBody');
-    if (!item || !item.$element || !item.$element[0]) { return; }
-    var el = item.$element[0];
-    var snap = clayConfig.meta && clayConfig.meta.userData && clayConfig.meta.userData.diag;
-    var html = '';
-    function line(txt) { html += '<div style="margin:2px 0">' + txt + '</div>'; }
-    if (!snap) {
-      line(dg('loading'));
-    } else {
-      var s = diagDict();
-      var sensNames = (s.d.RaiseSensitivity && s.d.RaiseSensitivity.options) ||
-                      (s.en.RaiseSensitivity && s.en.RaiseSensitivity.options) || [];
-      line(fillT(dg('today'), { a: snap.todayA || 0, b: snap.todayB || 0 }));
-      line(fillT(dg('sleep'), { n: snap.sleepLast || 0 }));
-      if (snap.pauseStart) {
-        var end = (snap.pauseEnd && snap.pauseEnd >= snap.pauseStart)
-          ? fmtDiagTs(snap.pauseEnd) : dg('pauseLive');
-        line(fillT(dg('pause'), { s: fmtDiagTs(snap.pauseStart), e: end }));
-      } else {
-        line(dg('pauseNone'));
-      }
-      var trigVal = dg('none');
-      if (snap.lastTrig) {
-        var tp = String(snap.lastTrig).split(',');
-        if (tp.length >= 4) {
-          var tPath = (tp[0] === '1') ? 'B' : (tp[0] === '2' ? 'R' : 'A');
-          trigVal = tPath + ' · (' + tp[1] + ', ' + tp[2] + ', ' + tp[3] + ')';
-        }
-      }
-      line(fillT(dg('lastTrig'), { v: trigVal }));
-      var vetoVal = dg('none');
-      if (snap.lastVeto) {
-        var vp = String(snap.lastVeto).split(',');
-        if (vp.length >= 4) {
-          var vpath = (snap.lastVetoPath === 0) ? 'A' : (snap.lastVetoPath === 2 ? 'R' : 'B');
-          var vr = vp[0] === '1' ? dg('vetoDead')
-                 : vp[0] === '2' ? dg('vetoTimeout')
-                 : vp[0] === '4' ? dg('vetoTransit')
-                 : vp[0] === '13' ? 'rtw_timeout'
-                 : vp[0] === '14' ? 'rtw_resting_hand'
-                 : vp[0] === '15' ? 'rtw_direction'
-                 : vp[0] === '16' ? 'rtw_rotation'
-                 : vp[0] === '17' ? 'rtw_outside_view'
-                 : vp[0] === '18' ? 'rtw_unsettled'
-                 : vp[0] === '19' ? 'rtw_gravity'
-                 : dg('vetoLowRms');
-          var degPart = ((vpath === 'B' || vpath === 'R') && snap.lastVetoDeg && snap.lastVetoDeg > 0)
-            ? (' · ' + snap.lastVetoDeg + '°') : '';
-          var timePart = (snap.lastVetoTime && snap.lastVetoTime > 0)
-            ? (' · ' + fmtDiagTsSec(snap.lastVetoTime)) : '';
-          vetoVal = vpath + ' · ' + vr + degPart + timePart + ' · (' + vp[1] + ', ' + vp[2] + ', ' + vp[3] + ')';
-        }
-      }
-      line(fillT(dg('lastVeto'), { v: vetoVal }));
-      line(dg('last8'));
-      var evs = String(snap.events || '').split(';').filter(function(x) { return x.length > 0; });
-      if (evs.length === 0) {
-        line(dg('none'));
-      } else {
-        evs.forEach(function(evStr) {
-          var parts = evStr.split(',');
-          var path = parts[1] === '1' ? 'B' : (parts[1] === '2' ? 'R' : 'A');
-          var sens = sensNames[parseInt(parts[2] || '0', 10)] || parts[2] || '';
-          line(parts[0] + ' · ' + path + ' · ' + sens);
-        });
-      }
-      if (snap.fetchedAt) {
-        var ft = new Date(snap.fetchedAt);
-        var fp = function(n) { return (n < 10 ? '0' : '') + n; };
-        line(fillT(dg('updated'), { t: fp(ft.getHours()) + ':' + fp(ft.getMinutes()) }));
-      }
-    }
-    el.innerHTML = html;
-  }
-
   function applyLang(lang) {
     currentLang = lang || 'zh';
     var all = clayConfig.meta && clayConfig.meta.userData && clayConfig.meta.userData.i18n;
@@ -443,12 +317,6 @@ function customClayFn() {
     var submitText = pick(dict.submit, en.submit);
     if (submit && submitText) { submit.set(submitText); }
 
-    for (var ri = 0; ri < 3; ri++) {
-      var rItem = clayConfig.getItemById('RaiseSensInfo' + ri);
-      var rText = pick(dict['raiseSensInfo' + ri], en['raiseSensInfo' + ri]);
-      if (rItem && rText) { rItem.set(rText); }
-    }
-
     var enSecs = en.sections || {};
     var dSecs = dict.sections || {};
     var secIds = Object.keys(enSecs);
@@ -458,13 +326,12 @@ function customClayFn() {
       var secText = pick(dSecs[sid], enSecs[sid]);
       if (secHeading && secText) { secHeading.set(secText); }
     }
-    renderDiag();
 
     var keys = Object.keys(en);
     for (var k = 0; k < keys.length; k++) {
       var key = keys[k];
       if (key === 'heading' || key === 'submit' || key === 'sections' ||
-          key === 'diag' || key.indexOf('raiseSensInfo') === 0) { continue; }
+          key.indexOf('raiseSensInfo') === 0) { continue; }
       var item = clayConfig.getItemByMessageKey(key);
       if (!item || !item.$element || !item.$element[0]) { continue; }
       var el = item.$element[0];
@@ -506,10 +373,6 @@ function customClayFn() {
     langItem.on('change', function() {
       applyLang(langItem.get() || 'zh');
     });
-    // Diagnostics clear toggle auto-resets every build: turning it on and
-    // saving clears the watch counters, and it comes back off next time.
-    var diagClearItem = clayConfig.getItemByMessageKey('DiagClear');
-    if (diagClearItem) { diagClearItem.set(false); }
   });
 }
 
@@ -518,269 +381,6 @@ var clay = new Clay(clayConfig, customClayFn, {
   autoHandleEvents: false,
   userData: { i18n: I18N }
 });
-
-var diagSnapshot = null;
-var diagUploadInFlight = false;
-
-function loadDiagUploadQueue() {
-  try {
-    var raw = localStorage.getItem(DIAG_QUEUE_KEY);
-    if (!raw) return [];
-    var parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch (e) {
-    return [];
-  }
-}
-
-function saveDiagUploadQueue(q) {
-  try {
-    if (!q || q.length === 0) {
-      localStorage.removeItem(DIAG_QUEUE_KEY);
-    } else {
-      var trimmed = (q.length > DIAG_QUEUE_MAX) ? q.slice(q.length - DIAG_QUEUE_MAX) : q;
-      localStorage.setItem(DIAG_QUEUE_KEY, JSON.stringify(trimmed));
-    }
-  } catch (e) {
-    // silent failure
-  }
-}
-
-var diagRawAsm = {};
-
-function parseDiagEventPayload(raw) {
-  var out = [];
-  if (typeof raw !== 'string' || raw.length === 0) return out;
-  var bar = raw.indexOf('|');
-  if (bar < 1) return out;
-  var session = parseInt(raw.slice(0, bar), 10) || 0;
-  var body = raw.slice(bar + 1);
-  var items = body.split(';');
-  for (var i = 0; i < items.length; i++) {
-    var s = items[i];
-    if (!s) continue;
-    var p = s.split(',');
-    var code = p[0];
-    var ts = parseInt(p[1], 10) || Math.floor(Date.now() / 1000);
-    if (code === 'T' && p.length >= 7) {
-      var trigPath = p[2] === 'B' ? 'B' : (p[2] === 'R' ? 'R' : 'A');
-      var trigObj = {
-        session: session,
-        ts: ts,
-        kind: 'trigger',
-        path: trigPath,
-        tier: parseInt(p[3], 10) || 0,
-        vec: [parseInt(p[4], 10) || 0, parseInt(p[5], 10) || 0, parseInt(p[6], 10) || 0]
-      };
-      if (trigObj.path === 'A' && p.length >= 15) {
-        trigObj.diag = {
-          ems: parseInt(p[7], 10) || 0,
-          re_drift: parseInt(p[8], 10) || 0,
-          re_adev: parseInt(p[9], 10) || 0,
-          re_both: parseInt(p[10], 10) || 0,
-          hold_dip: parseInt(p[11], 10) || 0,
-          gait_hold: parseInt(p[12], 10) || 0,
-          early: parseInt(p[13], 10) || 0,
-          conf: parseInt(p[14], 10) || 0
-        };
-      } else if (trigObj.path === 'B' && p.length >= 11) {
-        trigObj.b_valid = parseInt(p[7], 10) ? 1 : 0;
-        trigObj.anchor = [parseInt(p[8], 10) || 0, parseInt(p[9], 10) || 0, parseInt(p[10], 10) || 0];
-        // v0.1.33 D5: extended telemetry (peak rate x10, min span200 x10, rest ring fill, nearest anchor x10)
-        if (p.length >= 15 && p[11] !== '') {
-          trigObj.rate = parseInt(p[11], 10) || 0;
-          trigObj.sp200 = parseInt(p[12], 10) || 0;
-          trigObj.rest_n = parseInt(p[13], 10) || 0;
-          trigObj.near = parseInt(p[14], 10) || 0;
-        }
-      } else if (trigObj.path === 'R' && p.length >= 14) {
-        trigObj.box = p[7] === 'U' ? 'upright' : (p[7] === 'L' ? 'lying' : 'none');
-        trigObj.rot_mg = parseInt(p[8], 10) || 0;
-        trigObj.box_dist_mg = parseInt(p[9], 10) || 0;
-        trigObj.v2r_ms = parseInt(p[10], 10) || 0;
-        trigObj.resting = [parseInt(p[11], 10) || 0, parseInt(p[12], 10) || 0, parseInt(p[13], 10) || 0];
-      }
-      out.push(trigObj);
-    } else if (code === 'V' && p.length >= 8) {
-      var vetoPath = p[2] === 'B' ? 'B' : (p[2] === 'R' ? 'R' : 'A');
-      var vetoObj = {
-        session: session,
-        ts: ts,
-        kind: 'veto',
-        path: vetoPath,
-        reason: p[3] || 'unknown',
-        deg: parseInt(p[4], 10) || 0,
-        vec: [parseInt(p[5], 10) || 0, parseInt(p[6], 10) || 0, parseInt(p[7], 10) || 0]
-      };
-      if (vetoObj.path === 'B' && p.length >= 12) {
-        vetoObj.b_valid = parseInt(p[8], 10) ? 1 : 0;
-        vetoObj.anchor = [parseInt(p[9], 10) || 0, parseInt(p[10], 10) || 0, parseInt(p[11], 10) || 0];
-        // v0.1.33 D5: extended telemetry
-        if (p.length >= 16 && p[12] !== '') {
-          vetoObj.rate = parseInt(p[12], 10) || 0;
-          vetoObj.sp200 = parseInt(p[13], 10) || 0;
-          vetoObj.rest_n = parseInt(p[14], 10) || 0;
-          vetoObj.near = parseInt(p[15], 10) || 0;
-        }
-      } else if (vetoObj.path === 'R' && p.length >= 14) {
-        vetoObj.box = p[8] === 'U' ? 'upright' : (p[8] === 'L' ? 'lying' : 'none');
-        vetoObj.rot_mg = parseInt(p[9], 10) || 0;
-        vetoObj.box_dist_mg = parseInt(p[10], 10) || 0;
-        vetoObj.resting = [parseInt(p[11], 10) || 0, parseInt(p[12], 10) || 0, parseInt(p[13], 10) || 0];
-      }
-      out.push(vetoObj);
-    } else if (code === 'L' && p.length >= 7) {
-      out.push({
-        session: session,
-        ts: ts,
-        kind: 'lower_off',
-        path: p[2] === 'B' ? 'B' : (p[2] === 'R' ? 'R' : 'A'),
-        age_ms: parseInt(p[3], 10) || 0,
-        vec: [parseInt(p[4], 10) || 0, parseInt(p[5], 10) || 0, parseInt(p[6], 10) || 0]
-      });
-    } else if (code === 'F' && p.length >= 6) {
-      var refillObj = {
-        session: session,
-        ts: ts,
-        kind: 'refill',
-        b_valid: parseInt(p[2], 10) ? 1 : 0,
-        anchor: [parseInt(p[3], 10) || 0, parseInt(p[4], 10) || 0, parseInt(p[5], 10) || 0]
-      };
-      // v0.1.33 D5: refill carries the whole rest-anchor ring (n, then x,y,z,age_s per anchor)
-      if (p.length >= 7 && p[6] !== '') {
-        var rn = parseInt(p[6], 10) || 0;
-        refillObj.rest_n = rn;
-        refillObj.ring = [];
-        for (var rk = 0; rk < rn; rk++) {
-          var base = 7 + rk * 4;
-          if (base + 3 < p.length && p[base] !== '') {
-            refillObj.ring.push({
-              x: parseInt(p[base], 10) || 0,
-              y: parseInt(p[base + 1], 10) || 0,
-              z: parseInt(p[base + 2], 10) || 0,
-              age_s: parseInt(p[base + 3], 10) || 0
-            });
-          }
-        }
-      }
-      out.push(refillObj);
-    } else if (code === 'K') {
-      out.push({
-        session: session,
-        ts: ts,
-        kind: 'tap_ok'
-      });
-    } else if (code === 'R' && p.length >= 3) {
-      var rejObj = {
-        session: session,
-        ts: ts,
-        kind: 'tap_reject',
-        reason: p[2] || 'unknown'
-      };
-      if (p.length >= 4 && p[3] !== '') {
-        rejObj.deg = parseInt(p[3], 10) || 0;
-      }
-      out.push(rejObj);
-    } else if (code === 'W' && p.length >= 6) {
-      var seq = parseInt(p[2], 10) || 0;
-      var cIdx = parseInt(p[3], 10) || 0;
-      var cTot = parseInt(p[4], 10) || 0;
-      var slice = p[5] || '';
-      if (cTot > 0 && cTot <= 8 && cIdx >= 0 && cIdx < cTot) {
-        var key = session + ':' + seq;
-        var ent = diagRawAsm[key];
-        if (!ent || ent.total !== cTot) {
-          var ks = Object.keys(diagRawAsm);
-          if (ks.length >= 4) { delete diagRawAsm[ks[0]]; }
-          ent = { ts: ts, total: cTot, parts: {}, got: 0 };
-          diagRawAsm[key] = ent;
-        }
-        if (!(cIdx in ent.parts)) {
-          ent.parts[cIdx] = slice;
-          ent.got++;
-        }
-        if (ent.got >= ent.total) {
-          var fullB64 = '';
-          for (var ci = 0; ci < ent.total; ci++) {
-            fullB64 += ent.parts[ci] || '';
-          }
-          delete diagRawAsm[key];
-          out.push({
-            session: session,
-            ts: ent.ts,
-            kind: 'raw_accel',
-            seq: seq,
-            hz: 50,
-            scale_mg: 16,
-            n: 125,
-            pre_n: 50,
-            b64: fullB64
-          });
-        }
-      }
-    }
-  }
-  return out;
-}
-
-function flushDiagUploadQueue() {
-  if (diagUploadInFlight) return;
-  if (!DIAG_UPLOAD_URL) return;
-  var q = loadDiagUploadQueue();
-  if (q.length === 0) return;
-
-  var batch = q.slice(0, 50);
-  var batchLen = batch.length;
-  diagUploadInFlight = true;
-  try {
-    var xhr = new XMLHttpRequest();
-    xhr.open('POST', DIAG_UPLOAD_URL, true);
-    xhr.timeout = 8000;
-    try {
-      xhr.setRequestHeader('Content-Type', 'application/json');
-      if (DIAG_UPLOAD_TOKEN) {
-        xhr.setRequestHeader('X-Diag-Token', DIAG_UPLOAD_TOKEN);
-      }
-    } catch (hdrErr) {}
-    xhr.onreadystatechange = function() {
-      if (xhr.readyState !== 4) return;
-      diagUploadInFlight = false;
-      if (xhr.status >= 200 && xhr.status < 300) {
-        var cur = loadDiagUploadQueue();
-        var rem = cur.slice(batchLen);
-        saveDiagUploadQueue(rem);
-        if (rem.length > 0) {
-          setTimeout(flushDiagUploadQueue, 100);
-        }
-      }
-    };
-    xhr.onerror = function() { diagUploadInFlight = false; };
-    xhr.ontimeout = function() { diagUploadInFlight = false; };
-    xhr.send(JSON.stringify(batch));
-  } catch (e) {
-    diagUploadInFlight = false;
-  }
-}
-
-function enqueueDiagEventString(raw) {
-  var recs = parseDiagEventPayload(raw);
-  if (recs.length === 0) return;
-  var q = loadDiagUploadQueue();
-  for (var i = 0; i < recs.length; i++) {
-    q.push(recs[i]);
-  }
-  if (q.length > DIAG_QUEUE_MAX) {
-    q = q.slice(q.length - DIAG_QUEUE_MAX);
-  }
-  saveDiagUploadQueue(q);
-  flushDiagUploadQueue();
-}
-try { diagSnapshot = JSON.parse(localStorage.getItem('diag-snapshot') || 'null'); } catch (e0) {}
-var diagReplyCallback = null;
-
-function requestDiagFromWatch() {
-  sendDict({ DiagRequest: 1 });
-}
 
 /* ---------------------------------------------------- Weather Mapping --- */
 
@@ -1093,36 +693,21 @@ function scheduleRefresh(mins) {
 }
 
 Pebble.addEventListener('showConfiguration', function() {
-  // Request fresh diagnostics from watch first; generate Clay page when reply
-  // lands (900 ms fallback guarantees settings always open even if unreachable).
-  requestDiagFromWatch();
-  var opened = false;
-  function openNow() {
-    if (opened) { return; }
-    opened = true;
-    diagReplyCallback = null;
-    clay.meta = {
-      activeWatchInfo: Pebble.getActiveWatchInfo ? Pebble.getActiveWatchInfo() : null,
-      accountToken: Pebble.getAccountToken ? Pebble.getAccountToken() : '',
-      watchToken: Pebble.getWatchToken ? Pebble.getWatchToken() : '',
-      userData: {
-        i18n: I18N,
-        diag: diagSnapshot
-      }
-    };
-    Pebble.openURL(clay.generateUrl());
-  }
-  diagReplyCallback = openNow;
-  setTimeout(openNow, 900);
+  clay.meta = {
+    activeWatchInfo: Pebble.getActiveWatchInfo ? Pebble.getActiveWatchInfo() : null,
+    accountToken: Pebble.getAccountToken() ? Pebble.getAccountToken() : '',
+    watchToken: Pebble.getWatchToken ? Pebble.getWatchToken() : '',
+    userData: {
+      i18n: I18N
+    }
+  };
+  Pebble.openURL(clay.generateUrl());
 });
 
 Pebble.addEventListener('webviewclosed', function(e) {
   if (!e || !e.response) return;
   try {
     var settings = clay.getSettings(e.response, false);
-    if (!settings.DiagClear || !settings.DiagClear.value) {
-      delete settings.DiagClear;
-    }
     var dict = Clay.prepareSettingsForAppMessage(settings);
     sendDict(dict);
     if (settings && settings.DataRefresh && settings.DataRefresh.value !== undefined) {
@@ -1144,43 +729,18 @@ Pebble.addEventListener('webviewclosed', function(e) {
   }
 });
 
-Pebble.addEventListener('appmessage', function(e) {
-  var p = e && e.payload;
-  if (!p) return;
-  if (typeof p.DiagEvent === 'string' && p.DiagEvent.length > 0) {
-    enqueueDiagEventString(p.DiagEvent);
-  }
-  if (typeof p.DiagTodayA !== 'undefined') {
-    diagSnapshot = {
-      todayA: p.DiagTodayA,
-      todayB: p.DiagTodayB,
-      sleepLast: p.DiagSleepLast,
-      pauseStart: p.DiagPauseStart,
-      pauseEnd: p.DiagPauseEnd,
-      events: p.DiagEvents || '',
-      lastTrig: p.DiagLastTrig || '',
-      lastVeto: p.DiagLastVeto || '',
-      lastVetoDeg: p.DiagLastVetoDeg || 0,
-      lastVetoPath: (typeof p.DiagLastVetoPath !== 'undefined') ? p.DiagLastVetoPath : 1,
-      lastVetoTime: p.DiagLastVetoTime || 0,
-      fetchedAt: Date.now()
-    };
-    try { localStorage.setItem('diag-snapshot', JSON.stringify(diagSnapshot)); } catch (e2) {}
-    if (diagReplyCallback) {
-      var cb = diagReplyCallback;
-      diagReplyCallback = null;
-      cb();
-    }
-  }
-});
-
 Pebble.addEventListener('ready', function() {
   var saved = loadSavedSettings();
   currentWeatherSource = saved.weatherSource;
   subscribeWeatherPlugin();
   refresh();
   scheduleRefresh(saved.refreshMin);
-  if (loadDiagUploadQueue().length > 0) {
-    flushDiagUploadQueue();
-  }
 });
+
+
+
+//////////////////
+// WEBPACK FOOTER
+// ./src/pkjs/index.js
+// module id = 2
+// module chunks = 0
