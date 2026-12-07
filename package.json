@@ -6,7 +6,7 @@
   "keywords": ["pebble-app"],
   "name": "solunar-face",
   "private": true,
-  "version": "0.1.27",
+  "version": "0.1.28",
   "pebble": {
     "capabilities": ["configurable"],
     "displayName": "Solunar Cove",
