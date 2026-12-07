@@ -532,6 +532,8 @@ function saveDiagUploadQueue(q) {
   }
 }
 
+var diagRawAsm = {};
+
 function parseDiagEventPayload(raw) {
   var out = [];
   if (typeof raw !== 'string' || raw.length === 0) return out;
@@ -547,14 +549,27 @@ function parseDiagEventPayload(raw) {
     var code = p[0];
     var ts = parseInt(p[1], 10) || Math.floor(Date.now() / 1000);
     if (code === 'T' && p.length >= 7) {
-      out.push({
+      var trigObj = {
         session: session,
         ts: ts,
         kind: 'trigger',
         path: p[2] === 'B' ? 'B' : 'A',
         tier: parseInt(p[3], 10) || 0,
         vec: [parseInt(p[4], 10) || 0, parseInt(p[5], 10) || 0, parseInt(p[6], 10) || 0]
-      });
+      };
+      if (trigObj.path === 'A' && p.length >= 15) {
+        trigObj.diag = {
+          ems: parseInt(p[7], 10) || 0,
+          re_drift: parseInt(p[8], 10) || 0,
+          re_adev: parseInt(p[9], 10) || 0,
+          re_both: parseInt(p[10], 10) || 0,
+          hold_dip: parseInt(p[11], 10) || 0,
+          gait_hold: parseInt(p[12], 10) || 0,
+          early: parseInt(p[13], 10) || 0,
+          conf: parseInt(p[14], 10) || 0
+        };
+      }
+      out.push(trigObj);
     } else if (code === 'V' && p.length >= 8) {
       out.push({
         session: session,
@@ -582,6 +597,43 @@ function parseDiagEventPayload(raw) {
         rejObj.deg = parseInt(p[3], 10) || 0;
       }
       out.push(rejObj);
+    } else if (code === 'W' && p.length >= 6) {
+      var seq = parseInt(p[2], 10) || 0;
+      var cIdx = parseInt(p[3], 10) || 0;
+      var cTot = parseInt(p[4], 10) || 0;
+      var slice = p[5] || '';
+      if (cTot > 0 && cTot <= 8 && cIdx >= 0 && cIdx < cTot) {
+        var key = session + ':' + seq;
+        var ent = diagRawAsm[key];
+        if (!ent || ent.total !== cTot) {
+          var ks = Object.keys(diagRawAsm);
+          if (ks.length >= 4) { delete diagRawAsm[ks[0]]; }
+          ent = { ts: ts, total: cTot, parts: {}, got: 0 };
+          diagRawAsm[key] = ent;
+        }
+        if (!(cIdx in ent.parts)) {
+          ent.parts[cIdx] = slice;
+          ent.got++;
+        }
+        if (ent.got >= ent.total) {
+          var fullB64 = '';
+          for (var ci = 0; ci < ent.total; ci++) {
+            fullB64 += ent.parts[ci] || '';
+          }
+          delete diagRawAsm[key];
+          out.push({
+            session: session,
+            ts: ent.ts,
+            kind: 'raw_accel',
+            seq: seq,
+            hz: 50,
+            scale_mg: 16,
+            n: 125,
+            pre_n: 50,
+            b64: fullB64
+          });
+        }
+      }
     }
   }
   return out;
