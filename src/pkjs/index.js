@@ -571,6 +571,13 @@ function parseDiagEventPayload(raw) {
       } else if (trigObj.path === 'B' && p.length >= 11) {
         trigObj.b_valid = parseInt(p[7], 10) ? 1 : 0;
         trigObj.anchor = [parseInt(p[8], 10) || 0, parseInt(p[9], 10) || 0, parseInt(p[10], 10) || 0];
+        // v0.1.33 D5: extended telemetry (peak rate x10, min span200 x10, rest ring fill, nearest anchor x10)
+        if (p.length >= 15 && p[11] !== '') {
+          trigObj.rate = parseInt(p[11], 10) || 0;
+          trigObj.sp200 = parseInt(p[12], 10) || 0;
+          trigObj.rest_n = parseInt(p[13], 10) || 0;
+          trigObj.near = parseInt(p[14], 10) || 0;
+        }
       }
       out.push(trigObj);
     } else if (code === 'V' && p.length >= 8) {
@@ -586,16 +593,41 @@ function parseDiagEventPayload(raw) {
       if (vetoObj.path === 'B' && p.length >= 12) {
         vetoObj.b_valid = parseInt(p[8], 10) ? 1 : 0;
         vetoObj.anchor = [parseInt(p[9], 10) || 0, parseInt(p[10], 10) || 0, parseInt(p[11], 10) || 0];
+        // v0.1.33 D5: extended telemetry
+        if (p.length >= 16 && p[12] !== '') {
+          vetoObj.rate = parseInt(p[12], 10) || 0;
+          vetoObj.sp200 = parseInt(p[13], 10) || 0;
+          vetoObj.rest_n = parseInt(p[14], 10) || 0;
+          vetoObj.near = parseInt(p[15], 10) || 0;
+        }
       }
       out.push(vetoObj);
     } else if (code === 'F' && p.length >= 6) {
-      out.push({
+      var refillObj = {
         session: session,
         ts: ts,
         kind: 'refill',
         b_valid: parseInt(p[2], 10) ? 1 : 0,
         anchor: [parseInt(p[3], 10) || 0, parseInt(p[4], 10) || 0, parseInt(p[5], 10) || 0]
-      });
+      };
+      // v0.1.33 D5: refill carries the whole rest-anchor ring (n, then x,y,z,age_s per anchor)
+      if (p.length >= 7 && p[6] !== '') {
+        var rn = parseInt(p[6], 10) || 0;
+        refillObj.rest_n = rn;
+        refillObj.ring = [];
+        for (var rk = 0; rk < rn; rk++) {
+          var base = 7 + rk * 4;
+          if (base + 3 < p.length && p[base] !== '') {
+            refillObj.ring.push({
+              x: parseInt(p[base], 10) || 0,
+              y: parseInt(p[base + 1], 10) || 0,
+              z: parseInt(p[base + 2], 10) || 0,
+              age_s: parseInt(p[base + 3], 10) || 0
+            });
+          }
+        }
+      }
+      out.push(refillObj);
     } else if (code === 'K') {
       out.push({
         session: session,
