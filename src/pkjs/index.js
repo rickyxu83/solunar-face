@@ -568,10 +568,13 @@ function parseDiagEventPayload(raw) {
           early: parseInt(p[13], 10) || 0,
           conf: parseInt(p[14], 10) || 0
         };
+      } else if (trigObj.path === 'B' && p.length >= 11) {
+        trigObj.b_valid = parseInt(p[7], 10) ? 1 : 0;
+        trigObj.anchor = [parseInt(p[8], 10) || 0, parseInt(p[9], 10) || 0, parseInt(p[10], 10) || 0];
       }
       out.push(trigObj);
     } else if (code === 'V' && p.length >= 8) {
-      out.push({
+      var vetoObj = {
         session: session,
         ts: ts,
         kind: 'veto',
@@ -579,6 +582,19 @@ function parseDiagEventPayload(raw) {
         reason: p[3] || 'unknown',
         deg: parseInt(p[4], 10) || 0,
         vec: [parseInt(p[5], 10) || 0, parseInt(p[6], 10) || 0, parseInt(p[7], 10) || 0]
+      };
+      if (vetoObj.path === 'B' && p.length >= 12) {
+        vetoObj.b_valid = parseInt(p[8], 10) ? 1 : 0;
+        vetoObj.anchor = [parseInt(p[9], 10) || 0, parseInt(p[10], 10) || 0, parseInt(p[11], 10) || 0];
+      }
+      out.push(vetoObj);
+    } else if (code === 'F' && p.length >= 6) {
+      out.push({
+        session: session,
+        ts: ts,
+        kind: 'refill',
+        b_valid: parseInt(p[2], 10) ? 1 : 0,
+        anchor: [parseInt(p[3], 10) || 0, parseInt(p[4], 10) || 0, parseInt(p[5], 10) || 0]
       });
     } else if (code === 'K') {
       out.push({
