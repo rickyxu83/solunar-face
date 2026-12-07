@@ -126,10 +126,12 @@ enum {
 // Smart Raise Light (v0.1.15 Suunto Core Like v0.9.28 port; v0.1.19–0.1.22 tuning):
 // dual-path detection on the 50 Hz accelerometer stream (single arbiter + global cooldown).
 // Path A (primary, standing/sitting): full-vector viewing cone centered at
-//   V_std = (0, -342, -940) (20 deg pitch toward viewer, symmetric in X):
+//   V_std = (0, -342, -940) (20 deg pitch toward viewer, symmetric in X) on 2-sample FIR vector:
 //   exit/re-arm >= 38/45/52 deg -> enter <= 24/30/36 deg -> drift-bounded hold
-//   (< 5 deg across 200/160/120 ms) -> delayed confirmation window (360/300/200 ms
-//   staying inside enter+5 deg = 29/35/41 deg; exit -> transit veto, v0.1.25).
+//   (< 8 deg on 2-sample FIR across 200/160/120 ms, road-vib & 100 mg turn tolerant) ->
+//   confirmation window with early-exit on settled proof (v0.1.26): min 120 ms (all tiers)
+//   if last 160 ms (~150 ms) EMA-smoothed displacement < 2.0 deg; max 360/300/200 ms cap;
+//   exit enter+5 deg (29/35/41 deg) -> transit veto.
 // Path B (secondary, lying down; disabled in Conservative tier):
 //   relative rotation vs a still-window-refreshed baseline (8 samples, L1 drift <= 40 mg,
 //   outside viewing pose only) that freezes on rotation start, then RTW-style confirmation (v0.1.25):
@@ -147,7 +149,11 @@ enum {
 #define WRA_STD_Y             -342   // -sin(20 deg) * 1000: natural pitch toward viewer
 #define WRA_STD_Z             -940   // -cos(20 deg) * 1000: watch face up toward eyes
 #define WRA_SETTLE_DEV         200
-#define WRA_HOLD_DRIFT_COS  0.9962   // cos(5 deg): max total angular drift across Path A hold window
+#define WRA_HOLD_DRIFT_COS  0.9903   // cos(8.0 deg): hold angular drift on 2-sample FIR (v0.1.26 driving vib/turn)
+#define WRA_EMA_ALPHA         0.30   // EMA smoothing for Path A 160 ms settled-proof check (v0.1.26)
+#define WRA_CONFIRM_MIN_N        6   // 120 ms minimum confirm window before early-exit (all tiers, v0.1.26)
+#define WRA_SETTLED_RING         9   // 8 intervals = 160 ms (~150 ms) settled window at 50 Hz
+#define WRA_SETTLED_MAX_X10     20   // < 2.0 deg total displacement relative to window start -> settled!
 #define WRB_STILL_JERK_MG      150
 #define WRB_REFILL_SAMPLES       8
 #define WRB_REFILL_DRIFT_MG     40
@@ -288,11 +294,14 @@ typedef struct {
   // v0.1.25 appended path for generalized A/B veto (v3 size = 104 bytes):
   uint8_t last_veto_path;   // 0=A, 1=B (old v2/v3 vetoes migrate to 1=B)
   uint8_t _pad_v4[3];
+  // v0.1.26 appended epoch timestamp for last veto (v4 size = 108 bytes, total = 112 bytes):
+  uint32_t last_veto_time;  // epoch seconds (0 = none / migrated from <=v0.1.25)
 } DiagState;
 
 #define DIAG_V1_SIZE offsetof(DiagState, last_trig_valid)
 #define DIAG_V2_SIZE offsetof(DiagState, last_veto_deg)
 #define DIAG_V3_SIZE offsetof(DiagState, last_veto_path)
+#define DIAG_V4_SIZE offsetof(DiagState, last_veto_time)
 
 static DiagState s_diag;
 static bool s_diag_in_sleep = false;
@@ -314,9 +323,17 @@ static void diag_load(void) {
   if (n == (int)sizeof(s_diag) && s_diag.magic == DIAG_MAGIC) {
     return;
   }
-  if (n >= (int)DIAG_V3_SIZE && n < (int)sizeof(s_diag) && s_diag.magic == DIAG_MAGIC) {
+  if (n >= (int)DIAG_V4_SIZE && n < (int)sizeof(s_diag) && s_diag.magic == DIAG_MAGIC) {
+    // Seamless upgrade from v0.1.25 blob: preserve all fields, timestamp=0 (unrecorded)
+    s_diag.last_veto_time = 0;
+    diag_save();
+    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_DIAG migrated_v4 bytes=%d->%d", n, (int)sizeof(s_diag));
+    return;
+  }
+  if (n >= (int)DIAG_V3_SIZE && n < (int)DIAG_V4_SIZE && s_diag.magic == DIAG_MAGIC) {
     // Seamless upgrade from v0.1.24 blob: all prior vetoes were Path B
     s_diag.last_veto_path = (s_diag.last_veto_reason != DIAG_VETO_NONE) ? 1 : 0;
+    s_diag.last_veto_time = 0;
     diag_save();
     APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_DIAG migrated_v3 bytes=%d->%d", n, (int)sizeof(s_diag));
     return;
@@ -381,6 +398,7 @@ static void diag_record_veto(uint8_t path, uint8_t reason,
   s_diag.last_veto_y = y;
   s_diag.last_veto_z = z;
   s_diag.last_veto_deg = (uint8_t)max_deg;
+  s_diag.last_veto_time = (uint32_t)time(NULL);
   diag_save();
 }
 
@@ -422,8 +440,9 @@ static void send_diag(void) {
   APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_DIAG send a=%d b=%d sleep=%d p0=%lu p1=%lu n=%d ev=%s",
           (int)ta, (int)tb, (int)s_diag.sleep_last,
           (unsigned long)s_diag.pause_start, (unsigned long)s_diag.pause_end, n, ev);
-  APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_DIAG vec trig=%s veto=%s vpath=%d deg=%d",
-          trig_s, veto_s, (int)s_diag.last_veto_path, (int)s_diag.last_veto_deg);
+  APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_DIAG vec trig=%s veto=%s vpath=%d deg=%d vt=%lu",
+          trig_s, veto_s, (int)s_diag.last_veto_path, (int)s_diag.last_veto_deg,
+          (unsigned long)s_diag.last_veto_time);
   DictionaryIterator *iter;
   if (app_message_outbox_begin(&iter) == APP_MSG_OK) {
     dict_write_int32(iter, MESSAGE_KEY_DiagTodayA, ta);
@@ -436,6 +455,7 @@ static void send_diag(void) {
     dict_write_cstring(iter, MESSAGE_KEY_DiagLastVeto, veto_s);
     dict_write_int32(iter, MESSAGE_KEY_DiagLastVetoDeg, (int32_t)s_diag.last_veto_deg);
     dict_write_int32(iter, MESSAGE_KEY_DiagLastVetoPath, (int32_t)s_diag.last_veto_path);
+    dict_write_uint32(iter, MESSAGE_KEY_DiagLastVetoTime, s_diag.last_veto_time);
     app_message_outbox_send();
   }
 }
@@ -514,9 +534,18 @@ static BezelCandidate s_bezel_cand;
 // Path A: absolute pose machine
 static bool s_pa_armed = false;
 static int s_pa_settle = 0;
-static int s_pa_confirm = 0;                              // v0.1.25 delayed confirmation counter (0=off)
+static int s_pa_confirm = 0;                              // v0.1.25/26 confirmation counter (0=off)
 static int16_t s_pa_rx = 0, s_pa_ry = 0, s_pa_rz = 0;
 static uint64_t s_pa_anchor_ms = 0;
+static bool s_pa_in_cone = false;
+static uint64_t s_pa_entry_ms = 0;
+static bool s_pa_has_ema = false;
+static double s_pa_ex = 0.0, s_pa_ey = 0.0, s_pa_ez = 0.0;
+static double s_pa_ring_x[WRA_SETTLED_RING];
+static double s_pa_ring_y[WRA_SETTLED_RING];
+static double s_pa_ring_z[WRA_SETTLED_RING];
+static int s_pa_ring_idx = 0;
+static int s_pa_ring_n = 0;
 // Path B: relative rotation vs a still-window-refreshed resting baseline + 3-stage confirmation (v0.1.21/0.1.22)
 enum {
   RB_STAGE_IDLE     = 0,
@@ -2774,6 +2803,12 @@ static void smart_raise_reset(void) {
   s_pa_confirm = 0;
   s_pa_rx = 0; s_pa_ry = 0; s_pa_rz = 0;
   s_pa_anchor_ms = 0;
+  s_pa_in_cone = false;
+  s_pa_entry_ms = 0;
+  s_pa_has_ema = false;
+  s_pa_ex = 0.0; s_pa_ey = 0.0; s_pa_ez = 0.0;
+  s_pa_ring_idx = 0;
+  s_pa_ring_n = 0;
   s_rb_valid = false;
   s_rb_bx = 0; s_rb_by = 0; s_rb_bz = 0;
   s_rb_still = 0;
@@ -2892,6 +2927,7 @@ static bool try_fire_smart_light(int path, uint64_t sample64,
   s_pa_armed = false;
   s_pa_settle = 0;
   s_pa_confirm = 0;
+  s_pa_in_cone = false;
   rb_reset_confirm();
   s_rb_still = 0;
   s_rb_valid = false;
@@ -2926,58 +2962,106 @@ static int step_smart_raise_light(int16_t x, int16_t y, int16_t z,
          abs((int)z - 2 * (int)s_prev_z + (int)s_prev2_z);
   }
 
-  // ---- Path A: full-vector cone + drift-bounded hold + delayed confirmation (v0.1.25) ----
-  double pa_cos = vec_cos_angle(x, y, z, WRA_STD_X, WRA_STD_Y, WRA_STD_Z);
+  // ---- Path A: 2-sample FIR cone + drift-bounded hold + settled early-exit confirm (v0.1.26) ----
+  // 2-sample FIR average cancels 25-50 Hz road buzz with zero exponential tail lag.
+  int32_t pa_fx = ((int32_t)x + (int32_t)s_prev_x) / 2;
+  int32_t pa_fy = ((int32_t)y + (int32_t)s_prev_y) / 2;
+  int32_t pa_fz = ((int32_t)z + (int32_t)s_prev_z) / 2;
+  if (!s_pa_has_ema) {
+    s_pa_ex = (double)x; s_pa_ey = (double)y; s_pa_ez = (double)z;
+    s_pa_has_ema = true;
+  } else {
+    s_pa_ex = WRA_EMA_ALPHA * (double)x + (1.0 - WRA_EMA_ALPHA) * s_pa_ex;
+    s_pa_ey = WRA_EMA_ALPHA * (double)y + (1.0 - WRA_EMA_ALPHA) * s_pa_ey;
+    s_pa_ez = WRA_EMA_ALPHA * (double)z + (1.0 - WRA_EMA_ALPHA) * s_pa_ez;
+  }
+  s_pa_ring_x[s_pa_ring_idx] = s_pa_ex;
+  s_pa_ring_y[s_pa_ring_idx] = s_pa_ey;
+  s_pa_ring_z[s_pa_ring_idx] = s_pa_ez;
+  s_pa_ring_idx = (s_pa_ring_idx + 1) % WRA_SETTLED_RING;
+  if (s_pa_ring_n < WRA_SETTLED_RING) s_pa_ring_n++;
+
+  double pa_cos = vec_cos_angle(pa_fx, pa_fy, pa_fz, WRA_STD_X, WRA_STD_Y, WRA_STD_Z);
   if (s_pa_confirm > 0) {
-    // Delayed confirmation window: vector must stay within (enter_cone + 5 deg)
+    // Compute max EMA displacement across last 160 ms (~150 ms) relative to window start
+    int max_disp_x10 = 999;
+    if (s_pa_ring_n >= WRA_SETTLED_RING) {
+      int base = s_pa_ring_idx;
+      double bx = s_pa_ring_x[base], by = s_pa_ring_y[base], bz = s_pa_ring_z[base];
+      max_disp_x10 = 0;
+      for (int k = 1; k < WRA_SETTLED_RING; k++) {
+        int j = (base + k) % WRA_SETTLED_RING;
+        int d10 = vec_angle_x10_d(bx, by, bz, s_pa_ring_x[j], s_pa_ring_y[j], s_pa_ring_z[j]);
+        if (d10 > max_disp_x10) max_disp_x10 = d10;
+      }
+    }
+    // Confirmation window: vector must stay within (enter_cone + 5 deg)
     if (pa_cos < wra_confirm_cos()) {
-      // Exited cone during delayed confirmation -> transit veto! Must exit & re-enter.
+      // Exited cone during confirmation -> transit veto! Must exit & re-enter.
       int conf_n = s_pa_confirm;
       s_pa_confirm = 0;
       s_pa_settle = 0;
+      s_pa_in_cone = false;
       s_pa_armed = (pa_cos <= wra_exit_cos());
       diag_record_veto(0, DIAG_VETO_TRANSIT, x, y, z, 0);
       APP_LOG(APP_LOG_LEVEL_INFO,
-              "SOLUNAR_LIGHT path_a_transit_veto sens=%d n=%d cos1000=%d x=%d y=%d z=%d",
-              s_raise_sens, conf_n, (int)(pa_cos * 1000.0), (int)x, (int)y, (int)z);
-    } else if (++s_pa_confirm > wra_confirm_samples()) {
-      uint64_t total_ms = (sample64 >= s_pa_anchor_ms) ? (sample64 - s_pa_anchor_ms) : 0;
-      s_pa_confirm = 0;
-      s_pa_settle = 0;
-      s_pa_armed = false;
-      if (try_fire_smart_light(0, sample64, x, y, z, (int)(pa_cos * 1000.0))) {
-        lit_path = 1;
-        APP_LOG(APP_LOG_LEVEL_INFO,
-                "SOLUNAR_LIGHT path_a_total_delay ms=%lu hold=%d conf=%d",
-                (unsigned long)total_ms, wra_settle_samples(), wra_confirm_samples());
+              "SOLUNAR_LIGHT path_a_transit_veto sens=%d n=%d disp10=%d x=%d y=%d z=%d",
+              s_raise_sens, conf_n, max_disp_x10, (int)x, (int)y, (int)z);
+    } else {
+      int conf_elapsed = s_pa_confirm;
+      s_pa_confirm++;
+      bool early_ok = (conf_elapsed >= WRA_CONFIRM_MIN_N) &&
+                      (s_pa_ring_n >= WRA_SETTLED_RING) &&
+                      (max_disp_x10 < WRA_SETTLED_MAX_X10);
+      bool full_ok = (conf_elapsed >= wra_confirm_samples());
+      if (early_ok || full_ok) {
+        uint64_t total_ms = (sample64 >= s_pa_anchor_ms) ? (sample64 - s_pa_anchor_ms) : 0;
+        uint64_t entry_ms = (sample64 >= s_pa_entry_ms) ? (sample64 - s_pa_entry_ms) : 0;
+        s_pa_confirm = 0;
+        s_pa_settle = 0;
+        s_pa_in_cone = false;
+        s_pa_armed = false;
+        if (try_fire_smart_light(0, sample64, x, y, z, (int)(pa_cos * 1000.0))) {
+          lit_path = 1;
+          APP_LOG(APP_LOG_LEVEL_INFO,
+                  "SOLUNAR_LIGHT path_a_delay ms=%lu ems=%lu hold=%d conf=%d early=%d disp10=%d",
+                  (unsigned long)total_ms, (unsigned long)entry_ms,
+                  wra_settle_samples(), conf_elapsed, early_ok ? 1 : 0, max_disp_x10);
+        }
       }
     }
   } else if (pa_cos <= wra_exit_cos()) {
     s_pa_armed = true;
     s_pa_settle = 0;
+    s_pa_in_cone = false;
   } else if (s_pa_armed && pa_cos >= wra_enter_cos()) {
+    if (!s_pa_in_cone) {
+      s_pa_in_cone = true;
+      s_pa_entry_ms = sample64;
+    }
     if (s_pa_settle == 0) {
-      s_pa_rx = x; s_pa_ry = y; s_pa_rz = z;
+      s_pa_rx = (int16_t)pa_fx; s_pa_ry = (int16_t)pa_fy; s_pa_rz = (int16_t)pa_fz;
       s_pa_anchor_ms = sample64;
       s_pa_settle = 1;
     } else {
-      int adev = abs((int)x - (int)s_pa_rx) +
-                 abs((int)y - (int)s_pa_ry) +
-                 abs((int)z - (int)s_pa_rz);
-      double drift_cos = vec_cos_angle(s_pa_rx, s_pa_ry, s_pa_rz, x, y, z);
+      int adev = abs((int)pa_fx - (int)s_pa_rx) +
+                 abs((int)pa_fy - (int)s_pa_ry) +
+                 abs((int)pa_fz - (int)s_pa_rz);
+      double drift_cos = vec_cos_angle(s_pa_rx, s_pa_ry, s_pa_rz, pa_fx, pa_fy, pa_fz);
       if (drift_cos < WRA_HOLD_DRIFT_COS || adev > WRA_SETTLE_DEV) {
-        // Still moving (>= 5 deg angular drift or > 200 mg shock): re-anchor hold
-        s_pa_rx = x; s_pa_ry = y; s_pa_rz = z;
+        // Still moving (>= 8 deg angular drift or > 200 mg shock on 2-sample FIR): re-anchor hold
+        s_pa_rx = (int16_t)pa_fx; s_pa_ry = (int16_t)pa_fy; s_pa_rz = (int16_t)pa_fz;
         s_pa_anchor_ms = sample64;
         s_pa_settle = 1;
       } else if (++s_pa_settle >= wra_settle_samples()) {
-        // Hold satisfied -> enter delayed confirmation window (v0.1.25)
+        // Hold satisfied -> enter confirmation window (early-exit on settled proof or full cap)
         s_pa_settle = 0;
         s_pa_confirm = 1;
       }
     }
   } else {
     s_pa_settle = 0;                           // hysteresis band: wait for clean enter or exit
+    s_pa_in_cone = false;
   }
 
   // ---- Path B: relative rotation vs still-window-refreshed baseline + 3-stage confirmation ----
