@@ -159,7 +159,7 @@ enum {
 #define WRA_SETTLE_DEV         450   // mg L1 shock guard on 2-sample FIR (v0.1.28: 200 -> 450 tolerates vertical footstep bounce)
 #define WRA_HOLD_DRIFT_COS  0.9848   // cos(10.0 deg): hold angular drift on 2-sample FIR (v0.1.28: 8 -> 10 deg gait sway)
 #define WRA_EMA_ALPHA         0.30   // EMA smoothing for Path A settled-proof & gait mean-pose ring
-#define WRA_CONFIRM_MIN_N        6   // 120 ms minimum confirm window before crisp early-exit (all tiers)
+#define WRA_CONFIRM_MIN_N        4   // 80 ms minimum confirm window before crisp early-exit (v0.1.31 R4b; 160 ms EMA <2.0 deg unchanged)
 #define WRA_CRISP_WIN            9   // last 9 samples = 160 ms (~150 ms) crisp settled window at 50 Hz
 #define WRA_SETTLED_RING        30   // 30 samples = 600 ms EMA ring (160 ms crisp + overlapping 480 ms stride-canceling means; v0.1.30)
 #define WRA_SETTLED_MAX_X10     20   // < 2.0 deg total displacement relative to 160 ms window start -> crisp settled
@@ -170,7 +170,8 @@ enum {
 #define WRA_GAIT_HOLD_NET_X10   75   // < 7.5 deg net angle between 1st and 3rd 100 ms chunks -> gait-stable hold (v0.1.30)
 #define WRA_GAIT_RAD_T2_X10     14   // <= 1.4 deg outward radial increase over 180 ms (<= 7.8 deg/s; v0.1.30 review amendment)
 #define WRA_GAIT_RAD_STRIDE_X10  9   // <= 0.9 deg outward radial increase over 120 ms stride means (<= 7.5 deg/s; v0.1.30)
-#define WRA_HOLD_DIP_GRACE_N    10   // <= 200 ms brief rim-dip grace during hold/gait track (only while > exit_cos; v0.1.30)
+#define WRA_HOLD_DIP_GRACE_N    10   // <= 200 ms pure freeze rim-dip grace during hold/gait track (> exit_cos; v0.1.30)
+#define WRA_HOLD_DIP_DECAY_N    20   // 200-400 ms soft settle-decay (-2/tick, clear post_n, require enter_cos) before hard reset (> exit_cos; v0.1.31 C2)
 #define WRA_CONFIRM_GRACE_N     10   // <= 200 ms brief rim-bounce grace during confirm (only while > exit_cos)
 #define WRB_STILL_JERK_MG      150
 #define WRB_REFILL_SAMPLES       8
@@ -3520,30 +3521,37 @@ static int step_smart_raise_light(int16_t x, int16_t y, int16_t z,
                          (max_disp_x10 < WRA_SETTLED_MAX_X10);
       bool early_gait = false;
       int gait_disp_x10 = 999;
-      if (!early_crisp && conf_elapsed >= WRA_GAIT_CONF_MIN && s_pa_ring_n >= WRA_SETTLED_RING) {
-        // v0.1.30 stride-canceling overlapping 480 ms (24-sample) means shifted by 120 ms (6 samples):
-        // M1 = [-600..-120 ms], M2 = [-480..0 ms] -> 2 Hz gait cancels inside each window while creep drifts.
-        const int stride_n = 24;
-        const int shift_n = WRA_SETTLED_RING - stride_n; // 6 samples = 120 ms
-        int32_t m1x = 0, m1y = 0, m1z = 0, m2x = 0, m2y = 0, m2z = 0;
-        for (int k = 0; k < stride_n; k++) {
-          int j1 = (s_pa_ring_idx + k) % WRA_SETTLED_RING;
-          int j2 = (s_pa_ring_idx + shift_n + k) % WRA_SETTLED_RING;
-          m1x += s_pa_ring_x[j1]; m1y += s_pa_ring_y[j1]; m1z += s_pa_ring_z[j1];
-          m2x += s_pa_ring_x[j2]; m2y += s_pa_ring_y[j2]; m2z += s_pa_ring_z[j2];
-        }
-        m1x /= stride_n; m1y /= stride_n; m1z /= stride_n;
-        m2x /= stride_n; m2y /= stride_n; m2z /= stride_n;
-        if (vec_cos_angle(m1x, m1y, m1z, WRA_STD_X, WRA_STD_Y, WRA_STD_Z) >= wra_enter_cos() &&
-            vec_cos_angle(m2x, m2y, m2z, WRA_STD_X, WRA_STD_Y, WRA_STD_Z) >= wra_enter_cos()) {
-          gait_disp_x10 = vec_angle_x10_d((double)m1x, (double)m1y, (double)m1z,
-                                          (double)m2x, (double)m2y, (double)m2z);
-          int rad_m1 = vec_angle_x10_d((double)m1x, (double)m1y, (double)m1z,
-                                       (double)WRA_STD_X, (double)WRA_STD_Y, (double)WRA_STD_Z);
-          int rad_m2 = vec_angle_x10_d((double)m2x, (double)m2y, (double)m2z,
-                                       (double)WRA_STD_X, (double)WRA_STD_Y, (double)WRA_STD_Z);
-          if (gait_disp_x10 < WRA_GAIT_MEAN_X10 && (rad_m2 - rad_m1) <= WRA_GAIT_RAD_STRIDE_X10) {
-            early_gait = true;
+      if (!early_crisp && conf_elapsed >= WRA_GAIT_CONF_MIN) {
+        // v0.1.31 R2b dual-window stride-canceling overlapping means ({360 ms, 480 ms}, each shifted 120 ms):
+        // 360 ms (18+6=24 samples) flushes pre-raise M1 transient 120 ms earlier & fits faster cadences;
+        // 480 ms (24+6=30 samples) cancels ~2 Hz stride. Both enforce <2.5 deg total & <=0.9 deg outward radial.
+        static const int k_stride_wins[2] = { 18, 24 };
+        const int shift_n = 6; // 120 ms shift
+        for (int wi = 0; wi < 2 && !early_gait; wi++) {
+          int stride_n = k_stride_wins[wi];
+          int need_n = stride_n + shift_n;
+          if (s_pa_ring_n < need_n) continue;
+          int32_t m1x = 0, m1y = 0, m1z = 0, m2x = 0, m2y = 0, m2z = 0;
+          for (int k = 0; k < stride_n; k++) {
+            int j1 = (s_pa_ring_idx - need_n + k + WRA_SETTLED_RING) % WRA_SETTLED_RING;
+            int j2 = (s_pa_ring_idx - stride_n + k + WRA_SETTLED_RING) % WRA_SETTLED_RING;
+            m1x += s_pa_ring_x[j1]; m1y += s_pa_ring_y[j1]; m1z += s_pa_ring_z[j1];
+            m2x += s_pa_ring_x[j2]; m2y += s_pa_ring_y[j2]; m2z += s_pa_ring_z[j2];
+          }
+          m1x /= stride_n; m1y /= stride_n; m1z /= stride_n;
+          m2x /= stride_n; m2y /= stride_n; m2z /= stride_n;
+          if (vec_cos_angle(m1x, m1y, m1z, WRA_STD_X, WRA_STD_Y, WRA_STD_Z) >= wra_enter_cos() &&
+              vec_cos_angle(m2x, m2y, m2z, WRA_STD_X, WRA_STD_Y, WRA_STD_Z) >= wra_enter_cos()) {
+            int gd = vec_angle_x10_d((double)m1x, (double)m1y, (double)m1z,
+                                     (double)m2x, (double)m2y, (double)m2z);
+            int rad_m1 = vec_angle_x10_d((double)m1x, (double)m1y, (double)m1z,
+                                         (double)WRA_STD_X, (double)WRA_STD_Y, (double)WRA_STD_Z);
+            int rad_m2 = vec_angle_x10_d((double)m2x, (double)m2y, (double)m2z,
+                                         (double)WRA_STD_X, (double)WRA_STD_Y, (double)WRA_STD_Z);
+            if (gd < WRA_GAIT_MEAN_X10 && (rad_m2 - rad_m1) <= WRA_GAIT_RAD_STRIDE_X10) {
+              gait_disp_x10 = gd;
+              early_gait = true;
+            }
           }
         }
       }
@@ -3610,7 +3618,8 @@ static int step_smart_raise_light(int16_t x, int16_t y, int16_t z,
     s_pa_settle = 0;
     s_pa_in_cone = false;
     pa_reset_attempt_diag();
-  } else if (s_pa_armed && (pa_cos >= wra_enter_cos() || (s_pa_settle > 0 && pa_cos >= wra_confirm_cos()))) {
+  } else if (s_pa_armed && (pa_cos >= wra_enter_cos() ||
+             (s_pa_settle > 0 && s_pa_hold_dip < WRA_HOLD_DIP_GRACE_N && pa_cos >= wra_confirm_cos()))) {
     s_pa_hold_dip = 0;
     if (!s_pa_in_cone) {
       s_pa_in_cone = true;
@@ -3696,12 +3705,27 @@ static int step_smart_raise_light(int16_t x, int16_t y, int16_t z,
       }
     }
   } else {
-    // v0.1.30 brief rim-dip grace during hold/gait track (<= 200 ms while still > exit_cos)
-    if (s_pa_settle > 0 && pa_cos > wra_exit_cos() && s_pa_hold_dip < WRA_HOLD_DIP_GRACE_N) {
-      s_pa_hold_dip++;
-      if (s_pa_hold_dip_tot < 255) s_pa_hold_dip_tot++;
+    // v0.1.31 C2 hold rim-dip resilience (only while > exit_cos):
+    // <= 200 ms (10 ticks): pure freeze; 200-400 ms (11..20 ticks): clear post_n (Kimi watch-item A)
+    // + soft settle decay (-2/tick down to 0, preventing <8 deg/s outward-creep ratcheting, Kimi watch-item B);
+    // > 400 ms or <= exit_cos or settle decayed to 0: hard reset.
+    if (s_pa_settle > 0 && pa_cos > wra_exit_cos() && s_pa_hold_dip < WRA_HOLD_DIP_DECAY_N) {
+      if (s_pa_hold_dip >= WRA_HOLD_DIP_GRACE_N) {
+        s_pa_post_n = 0; // avoid stitching post_buf across >200 ms dip
+        if (s_pa_settle > 2) {
+          s_pa_settle -= 2;
+        } else {
+          s_pa_settle = 0;
+          s_pa_in_cone = false;
+          s_pa_hold_dip = 0;
+        }
+      }
+      if (s_pa_settle > 0) {
+        s_pa_hold_dip++;
+        if (s_pa_hold_dip_tot < 255) s_pa_hold_dip_tot++;
+      }
     } else {
-      s_pa_settle = 0;                         // hysteresis band or dip grace exhausted: reset hold
+      s_pa_settle = 0;                         // hysteresis band or dip cap exhausted: reset hold
       s_pa_in_cone = false;
       s_pa_hold_dip = 0;
       s_pa_post_n = 0;
