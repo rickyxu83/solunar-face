@@ -24,6 +24,7 @@
 #include <stddef.h>
 #include <string.h>
 #include "lang_i18n.h"
+#include "rtw_path.h"
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -86,6 +87,7 @@ static bool wx_is_choppy(int w) {
 #define PERSIST_DIAG            13  // v0.1.18: Smart Raise Light diagnostics (Suunto v0.9.28 port)
 #define PERSIST_DIAG_UPLOAD     14  // v0.1.27 private: 0 off (default), 1 test mode real-time upload
 #define PERSIST_DIAG_SESSION    15  // v0.1.27 private: uint32 session id (epoch seconds when turned on)
+#define PERSIST_LOWER_OFF       16  // v0.1.35 RTW exp: 0 off, 1 lower-off backlight cut (default ON)
 #define DIAG_MAGIC              0xD1A6028u
 
 enum {
@@ -240,6 +242,7 @@ static bool s_show_press = true;
 static bool s_smart_light = true;                   // Smart Raise Light (default ON for new users)
 static int s_raise_sens = 0;                        // 0 Conservative (default), 1 Normal, 2 Aggressive
 static bool s_sleep_pause = true;                   // Deep-sleep pause (default ON)
+static bool s_lower_off = true;                     // v0.1.35 RTW exp: controlled lower-off (default ON)
 static bool s_in_deep_sleep = false;
 static bool s_accel_subscribed = false;
 static bool s_health_subscribed = false;
@@ -330,7 +333,15 @@ enum {
   DIAG_VETO_CANCEL_TH    = 9,  // v0.1.32 telemetry: Path B Stage 3 theta < raise gate cancel
   DIAG_VETO_ST1_EXP      = 10, // v0.1.32 telemetry: Path B Stage 1 / S0-S2 expiration
   DIAG_VETO_COOLDOWN     = 11, // v0.1.32 telemetry: cooldown skip (Kimi #2 C5)
-  DIAG_VETO_DROOP        = 12  // v0.1.33 A3: end theta dropped >= 10 deg below apex before fire (late droop)
+  DIAG_VETO_DROOP        = 12, // v0.1.33 A3: end theta dropped >= 10 deg below apex before fire (late droop)
+  // v0.1.35 Path R (RTW rev 15) telemetry vetoes
+  DIAG_VETO_RTW_TIMEOUT  = 13, // RTW_BLOCK_TIMEOUT: rotation exceeded 2000 ms
+  DIAG_VETO_RTW_RESTING  = 14, // RTW_BLOCK_RESTING_HAND: lying box tremor RMS < 25 mg
+  DIAG_VETO_RTW_DIR      = 15, // RTW_BLOCK_DIRECTION: toward_view gate failed
+  DIAG_VETO_RTW_ROT      = 16, // RTW_BLOCK_ROTATION: insufficient chord rotation in view
+  DIAG_VETO_RTW_VIEW     = 17, // RTW_BLOCK_VIEW: left viewing box during confirmation
+  DIAG_VETO_RTW_MOTION   = 18, // RTW_BLOCK_MOTION: unsettled during confirmation
+  DIAG_VETO_RTW_GRAVITY  = 19  // RTW_BLOCK_GRAVITY: invalid accel magnitude aborted attempt
 };
 
 typedef struct {
@@ -383,7 +394,8 @@ enum {
   DIAG_UP_VETO       = 1,
   DIAG_UP_TAP_OK     = 2,
   DIAG_UP_TAP_REJECT = 3,
-  DIAG_UP_REFILL     = 4   // v0.1.32 telemetry: Path B resting anchor refill
+  DIAG_UP_REFILL     = 4,  // v0.1.32 telemetry: Path B resting anchor refill
+  DIAG_UP_LOWER_OFF  = 5   // v0.1.35 RTW exp: controlled lower-off (light_enable(false))
 };
 
 enum {
@@ -424,7 +436,23 @@ typedef struct {
   int16_t pb_ring_x[WRB_REST_ANCH_K];
   int16_t pb_ring_y[WRB_REST_ANCH_K];
   int16_t pb_ring_z[WRB_REST_ANCH_K];
+  // v0.1.35 Path R (RTW rev 15) telemetry & lower_off age
+  uint8_t has_pr;
+  uint8_t pr_box;         // RtwBoxId (0=none, 1=upright, 2=lying)
+  uint16_t pr_rot_mg;     // chord distance from resting reference (mg)
+  uint16_t pr_box_dist;   // distance to active viewing box (mg)
+  uint16_t pr_v2r_ms;     // view_to_raise_ms (trigger) or owned age_ms (lower_off)
+  int16_t pr_rx, pr_ry, pr_rz;
 } DiagUpItem;
+
+typedef struct {
+  uint8_t valid;
+  uint8_t box;
+  uint16_t rot_mg;
+  uint16_t box_dist;
+  uint16_t v2r_ms;
+  int16_t rx, ry, rz;
+} PathRDiagSnap;
 
 typedef struct {
   uint8_t valid;
@@ -479,6 +507,7 @@ static bool s_diag_reply_pending = false;
 static AppTimer *s_up_timer = NULL;
 static PathADiagSnap s_pa_trig_snap;
 static PathBDiagSnap s_pb_diag_snap;
+static PathRDiagSnap s_pr_diag_snap;
 
 static int8_t s_raw_ring[DIAG_RAW_LEN * 3];
 static int s_raw_ridx = 0;
@@ -598,6 +627,18 @@ static void diag_up_schedule(uint32_t delay_ms) {
   s_up_timer = app_timer_register(delay_ms, diag_up_timer_cb, NULL);
 }
 
+static char diag_path_char(uint8_t path) {
+  if (path == 0) return 'A';
+  if (path == 1) return 'B';
+  return 'R';
+}
+
+static char rtw_box_char(uint8_t box_id) {
+  if (box_id == RTW_BOX_UPRIGHT) return 'U';
+  if (box_id == RTW_BOX_LYING) return 'L';
+  return 'N';
+}
+
 static const char *diag_veto_reason_str(uint8_t reason) {
   switch (reason) {
     case DIAG_VETO_DEAD:         return "deadstill";
@@ -612,6 +653,13 @@ static const char *diag_veto_reason_str(uint8_t reason) {
     case DIAG_VETO_ST1_EXP:      return "st1_exp";
     case DIAG_VETO_COOLDOWN:     return "cooldown_skip";
     case DIAG_VETO_DROOP:        return "droop";
+    case DIAG_VETO_RTW_TIMEOUT:  return "rtw_timeout";
+    case DIAG_VETO_RTW_RESTING:  return "rtw_resting_hand";
+    case DIAG_VETO_RTW_DIR:      return "rtw_direction";
+    case DIAG_VETO_RTW_ROT:      return "rtw_rotation";
+    case DIAG_VETO_RTW_VIEW:     return "rtw_outside_view";
+    case DIAG_VETO_RTW_MOTION:   return "rtw_unsettled";
+    case DIAG_VETO_RTW_GRAVITY:  return "rtw_gravity";
     default:                     return "unknown";
   }
 }
@@ -681,6 +729,20 @@ static void diag_upload_enqueue(uint8_t kind, uint8_t path, uint8_t arg,
     }
   } else {
     s_up_q[tail].has_pb = 0;
+  }
+  if ((kind == DIAG_UP_LOWER_OFF || ((kind == DIAG_UP_TRIGGER || kind == DIAG_UP_VETO) && path == 2)) &&
+      s_pr_diag_snap.valid) {
+    s_up_q[tail].has_pr = 1;
+    s_up_q[tail].pr_box = s_pr_diag_snap.box;
+    s_up_q[tail].pr_rot_mg = s_pr_diag_snap.rot_mg;
+    s_up_q[tail].pr_box_dist = s_pr_diag_snap.box_dist;
+    s_up_q[tail].pr_v2r_ms = s_pr_diag_snap.v2r_ms;
+    s_up_q[tail].pr_rx = s_pr_diag_snap.rx;
+    s_up_q[tail].pr_ry = s_pr_diag_snap.ry;
+    s_up_q[tail].pr_rz = s_pr_diag_snap.rz;
+    s_pr_diag_snap.valid = 0;
+  } else {
+    s_up_q[tail].has_pr = 0;
   }
   s_up_count++;
   s_up_retries = 0;
@@ -769,9 +831,17 @@ static void diag_upload_flush(void) {
                         (int)it->pb_bx, (int)it->pb_by, (int)it->pb_bz,
                         (unsigned)it->pb_rate, (unsigned)it->pb_sp200,
                         (unsigned)it->pb_rest_n, (unsigned)it->pb_near_d10);
+      } else if (it->path == 2 && it->has_pr) {
+        rlen = snprintf(rec, sizeof(rec), "T,%lu,R,%d,%d,%d,%d,%c,%u,%u,%u,%d,%d,%d;",
+                        (unsigned long)it->ts, (int)it->arg,
+                        (int)it->x, (int)it->y, (int)it->z,
+                        rtw_box_char(it->pr_box),
+                        (unsigned)it->pr_rot_mg, (unsigned)it->pr_box_dist,
+                        (unsigned)it->pr_v2r_ms,
+                        (int)it->pr_rx, (int)it->pr_ry, (int)it->pr_rz);
       } else {
         rlen = snprintf(rec, sizeof(rec), "T,%lu,%c,%d,%d,%d,%d;",
-                        (unsigned long)it->ts, it->path ? 'B' : 'A',
+                        (unsigned long)it->ts, diag_path_char(it->path),
                         (int)it->arg, (int)it->x, (int)it->y, (int)it->z);
       }
     } else if (it->kind == DIAG_UP_VETO) {
@@ -783,12 +853,24 @@ static void diag_upload_flush(void) {
                         (int)it->pb_bx, (int)it->pb_by, (int)it->pb_bz,
                         (unsigned)it->pb_rate, (unsigned)it->pb_sp200,
                         (unsigned)it->pb_rest_n, (unsigned)it->pb_near_d10);
+      } else if (it->path == 2 && it->has_pr) {
+        rlen = snprintf(rec, sizeof(rec), "V,%lu,R,%s,%d,%d,%d,%d,%c,%u,%u,%d,%d,%d;",
+                        (unsigned long)it->ts, diag_veto_reason_str(it->arg),
+                        (int)it->deg, (int)it->x, (int)it->y, (int)it->z,
+                        rtw_box_char(it->pr_box),
+                        (unsigned)it->pr_rot_mg, (unsigned)it->pr_box_dist,
+                        (int)it->pr_rx, (int)it->pr_ry, (int)it->pr_rz);
       } else {
         rlen = snprintf(rec, sizeof(rec), "V,%lu,%c,%s,%d,%d,%d,%d;",
-                        (unsigned long)it->ts, it->path ? 'B' : 'A',
+                        (unsigned long)it->ts, diag_path_char(it->path),
                         diag_veto_reason_str(it->arg), (int)it->deg,
                         (int)it->x, (int)it->y, (int)it->z);
       }
+    } else if (it->kind == DIAG_UP_LOWER_OFF) {
+      rlen = snprintf(rec, sizeof(rec), "L,%lu,%c,%u,%d,%d,%d;",
+                      (unsigned long)it->ts, diag_path_char(it->path),
+                      (unsigned)(it->has_pr ? it->pr_v2r_ms : 0U),
+                      (int)it->x, (int)it->y, (int)it->z);
     } else if (it->kind == DIAG_UP_REFILL) {
       // v0.1.33 D5: refill records carry the whole rest-anchor ring (vector + age seconds)
       rlen = snprintf(rec, sizeof(rec), "F,%lu,%u,%d,%d,%d,%u",
@@ -1081,7 +1163,8 @@ static int s_gaze_view_cnt = 0;
 static int s_gaze_away_cnt = 0;
 
 // Viewing-pose tracking for Defense 3 (tap pose gate) & Defense 4 (detail auto-exit):
-// reuses s_gaze_viewing (Path A hysteresis) + s_b_viewing (Path B lying-down raise).
+// reuses s_gaze_viewing (Path A hysteresis) + s_b_viewing (Path B lying-down raise)
+// + Path R unified RTW_VIEWING (Normal/Aggressive only).
 static bool s_b_viewing = false;
 static int32_t s_b_vx = 0, s_b_vy = 0, s_b_vz = 0;
 static int s_b_away_cnt = 0;
@@ -1089,6 +1172,19 @@ static uint64_t s_last_view_ms = 0;
 static uint64_t s_last_sample_ms = 0;
 static AppTimer *s_detail_exit_timer = NULL;
 static bool s_auto_exiting_detail = false;
+
+// Path R (RTW rev 15) + unified VIEWING latch + controlled lower-off state (Normal/Aggressive only)
+#define LOWER_OFF_INTERACT_GUARD_MS 2000ULL
+static RtwDetector s_rtw;
+static uint64_t s_rtw_clock_ms = 0;
+static uint8_t s_rtw_decim = 0;
+static uint64_t s_rtw_last_veto_ms = 0;
+static bool s_rtw_attempt_vetoed = false;
+static bool s_light_owned = false;
+static uint64_t s_light_owned_ms = 0;
+static uint8_t s_light_owned_path = 0;
+static bool s_has_interact = false;
+static uint64_t s_last_interact_ms = 0;
 
 static double anim_phase_sec(void) {
   return (double)s_phase_ticks * 0.25;
@@ -3288,7 +3384,25 @@ static void trigger_interact_window(const char *reason) {
 }
 
 static bool is_viewing_pose(void) {
-  return s_accel_subscribed && (s_gaze_viewing || s_b_viewing);
+  return s_accel_subscribed &&
+         (s_gaze_viewing || s_b_viewing || (s_raise_sens > 0 && s_rtw.state == RTW_VIEWING));
+}
+
+static void mark_user_interaction(uint64_t ts_ms) {
+  (void)ts_ms;
+  s_has_interact = true;
+  s_last_interact_ms = s_rtw_clock_ms;
+}
+
+static void rtw_update_lying_from_hour(int hour) {
+  bool night = (hour >= RTW_LYING_NIGHT_START_HOUR || hour < RTW_LYING_NIGHT_END_HOUR);
+  rtw_detector_set_lying_view(&s_rtw, night);
+}
+
+static void rtw_sync_lying_from_clock(void) {
+  time_t now = time(NULL);
+  struct tm *tmv = localtime(&now);
+  if (tmv) rtw_update_lying_from_hour(tmv->tm_hour);
 }
 
 static void cancel_detail_exit_timer(void) {
@@ -3370,7 +3484,8 @@ static void apply_anim_mode_policy(void) {
 }
 
 static void minute_tick_cb(struct tm *tick_time, TimeUnits units_changed) {
-  (void)tick_time; (void)units_changed;
+  (void)units_changed;
+  if (tick_time) rtw_update_lying_from_hour(tick_time->tm_hour);
   // Redraws one static frame when frozen without starting any animation timer
   if (s_scene) layer_mark_dirty(s_scene);
   if (s_detail_layer && window_stack_get_top_window() == s_detail_win) {
@@ -3383,12 +3498,14 @@ static void on_app_focus(bool in_focus) {
     freeze_animation("blur");
     return;
   }
+  mark_user_interaction(0);
   if (s_anim_mode == ANIM_MODE_LOOKING && window_stack_get_top_window() == s_win) {
     trigger_interact_window("focus");
   }
 }
 
 static void toggle_detail_page(const char *src) {
+  mark_user_interaction(0);
   if (window_stack_get_top_window() == s_detail_win) {
     APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_GESTURE toggle src=%s action=close_detail", src);
     window_stack_pop(true);
@@ -3734,6 +3851,16 @@ static void smart_raise_reset(void) {
   s_pb_diag_snap.valid = 0;
   rb_reset_confirm();
   memset(s_rb_conf_d2, 0, sizeof(s_rb_conf_d2));
+  // Path R (RTW rev 15) reset; Normal -> 420 mg / 3, Aggressive -> 330 mg / 3
+  unsigned rtw_lvl = (s_raise_sens == 2) ? RTW_SENSITIVITY_HIGH : RTW_SENSITIVITY_NORMAL;
+  rtw_detector_init(&s_rtw, RTW_SENSITIVITY_CONFIRM_SAMPLES(rtw_lvl),
+                    RTW_SENSITIVITY_ROTATION_MG(rtw_lvl));
+  rtw_detector_set_view_angle(&s_rtw, RTW_VIEW_ANGLE_STANDARD);
+  rtw_sync_lying_from_clock();
+  s_rtw_decim = 1;
+  s_rtw_attempt_vetoed = false;
+  s_light_owned = false;
+  s_pr_diag_snap.valid = 0;
 }
 
 static bool smart_light_can_fire(uint64_t ts_ms) {
@@ -3826,22 +3953,22 @@ static void register_bezel_tap(uint64_t ts_ms, uint64_t onset_ms, const char *sr
   }
 
   s_last_toggle_ms = ts_ms;
+  mark_user_interaction(ts_ms);
   diag_upload_enqueue(DIAG_UP_TAP_OK, 0, 0, 0, 0, 0, 0);
   toggle_detail_page(src);
 }
 
-// Single Smart Raise Light arbitration point (v0.1.20):
-// Both Path A (path=0) and Path B (path=1) submit trigger candidates here.
-// Enforces global cross-A/B cooldown (s_last_light_ms / wr_cooldown_ms()),
-// consumes the competing path's in-flight state for the same raise so one
-// gesture never logs A->B or B->B duplicates, and executes light + diag once.
+// Single Smart Raise Light arbitration point (v0.1.20; extended for Path R in v0.1.35):
+// Path A (path=0), Path B (path=1), and Path R (path=2) submit trigger candidates here.
+// Enforces global cooldown (s_last_light_ms / wr_cooldown_ms()), consumes competing
+// in-flight state, latches unified RTW_VIEWING in Normal/Aggressive, and fires once.
 static bool try_fire_smart_light(int path, uint64_t sample64,
                                  int16_t x, int16_t y, int16_t z, int meta) {
   if (!smart_light_can_fire(sample64)) {
-    rb_sync_diag_snap();
+    if (path == 1) rb_sync_diag_snap();
     diag_upload_enqueue(DIAG_UP_VETO, (uint8_t)path, DIAG_VETO_COOLDOWN, 0, x, y, z);
     APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_LIGHT cooldown_skip path=%c sens=%d",
-            path == 0 ? 'A' : 'B', s_raise_sens);
+            diag_path_char((uint8_t)path), s_raise_sens);
     return false;
   }
 
@@ -3862,16 +3989,34 @@ static bool try_fire_smart_light(int path, uint64_t sample64,
   s_rb_last_tx = x; s_rb_last_ty = y; s_rb_last_tz = z;
   rb_sync_diag_snap();
 
+  // v0.1.35: Unified VIEWING latch & light ownership for controlled lower-off (Normal/Aggressive only).
+  // Conservative (s_raise_sens == 0) remains byte-for-byte identical to v0.1.33.
+  if (s_raise_sens > 0) {
+    s_light_owned = true;
+    s_light_owned_ms = s_rtw_clock_ms;
+    s_light_owned_path = (uint8_t)path;
+    if (path != 2) {
+      rtw_detector_enter_viewing(&s_rtw, s_rtw_clock_ms);
+    }
+  }
+
+  uint8_t pr_box = s_pr_diag_snap.box;
+  uint16_t pr_rot = s_pr_diag_snap.rot_mg;
+  uint16_t pr_v2r = s_pr_diag_snap.v2r_ms;
   diag_record_light(path, x, y, z);
   light_enable_interaction();
   if (path == 0) {
     APP_LOG(APP_LOG_LEVEL_INFO,
             "SOLUNAR_LIGHT trigger path=A sens=%d z=%d cos1000=%d",
             s_raise_sens, (int)z, meta);
-  } else {
+  } else if (path == 1) {
     APP_LOG(APP_LOG_LEVEL_INFO,
             "SOLUNAR_LIGHT trigger path=B sens=%d sumsq=%d",
             s_raise_sens, meta);
+  } else {
+    APP_LOG(APP_LOG_LEVEL_INFO,
+            "SOLUNAR_LIGHT trigger path=R sens=%d box=%s rot_mg=%u v2r_ms=%u",
+            s_raise_sens, rtw_box_name(pr_box), (unsigned)pr_rot, (unsigned)pr_v2r);
   }
   return true;
 }
@@ -4582,6 +4727,133 @@ static int step_smart_raise_light(int16_t x, int16_t y, int16_t z,
       }
     }
   }
+
+  // ---- Path R (v0.1.35): faithful lucaboox/pebble-raise-to-wake rev 15 @ 25 Hz (2:1 decimation) ----
+  // Active in Normal (1) & Aggressive (2) only; Conservative (0) never enters this branch.
+  s_rtw_decim ^= 1;
+  if (s_rtw_decim == 0 && lit_path == 0) {
+    s_rtw_clock_ms += RTW_SAMPLE_INTERVAL_MS;
+    if (s_light_owned && s_rtw_clock_ms > s_light_owned_ms &&
+        (s_rtw_clock_ms - s_light_owned_ms) > (uint64_t)RTW_INTERACTION_RELEASE_MS) {
+      s_light_owned = false;
+      rtw_detector_release_view(&s_rtw);
+    }
+    bool ext_in_retain = false;
+    if (s_rtw.state == RTW_VIEWING) {
+      if (s_light_owned_path == 0) {
+        ext_in_retain = (pa_cos > wra_exit_cos());
+      } else if (s_light_owned_path == 1) {
+        ext_in_retain = s_b_viewing;
+      }
+    }
+    RtwState prev_st = s_rtw.state;
+    RtwEvent rtw_ev = rtw_detector_update_ex(&s_rtw, x, y, z, s_rtw_clock_ms, false, ext_in_retain);
+    if (prev_st == RTW_ARMED && s_rtw.state == RTW_ROTATING) {
+      s_rtw_attempt_vetoed = false;
+    }
+    if (rtw_ev == RTW_EVENT_RAISE) {
+      s_pr_diag_snap.valid = 1;
+      s_pr_diag_snap.box = s_rtw.last_box;
+      s_pr_diag_snap.rot_mg = rtw_detector_rot_mg(&s_rtw);
+      s_pr_diag_snap.box_dist = rtw_detector_view_dist_mg(&s_rtw);
+      s_pr_diag_snap.v2r_ms = (uint16_t)(s_rtw.view_to_raise_ms > 65535U ? 65535U : s_rtw.view_to_raise_ms);
+      s_pr_diag_snap.rx = (int16_t)s_rtw.resting.x;
+      s_pr_diag_snap.ry = (int16_t)s_rtw.resting.y;
+      s_pr_diag_snap.rz = (int16_t)s_rtw.resting.z;
+      if (try_fire_smart_light(2, sample64, x, y, z, (int)s_pr_diag_snap.rot_mg)) {
+        lit_path = 3;
+        s_last_view_ms = sample64;
+        sync_detail_auto_exit("path_r_view");
+      } else {
+        s_pr_diag_snap.valid = 0;
+        rtw_detector_release_view(&s_rtw);
+      }
+    } else if (rtw_ev == RTW_EVENT_LOWERED) {
+      sync_detail_auto_exit("path_r_away");
+      if (s_rtw.lowered_fully) {
+        uint64_t age_ms = (s_light_owned && s_rtw_clock_ms >= s_light_owned_ms)
+                            ? (s_rtw_clock_ms - s_light_owned_ms) : 99999ULL;
+        const char *blk = NULL;
+        if (!s_lower_off) {
+          blk = "cfg_off";
+        } else if (window_stack_get_top_window() != s_win) {
+          blk = "not_main_win";
+        } else if (!s_light_owned || age_ms > (uint64_t)RTW_INTERACTION_RELEASE_MS) {
+          blk = "not_owned_or_expired";
+        } else if (s_has_interact && s_rtw_clock_ms >= s_last_interact_ms &&
+                   (s_rtw_clock_ms - s_last_interact_ms) < LOWER_OFF_INTERACT_GUARD_MS) {
+          blk = "recent_interact";
+        }
+        if (blk == NULL) {
+          uint8_t own_p = s_light_owned_path;
+          s_light_owned = false;
+          light_enable(false);
+          s_pr_diag_snap.valid = 1;
+          s_pr_diag_snap.box = s_rtw.last_box;
+          s_pr_diag_snap.rot_mg = rtw_detector_rot_mg(&s_rtw);
+          s_pr_diag_snap.box_dist = rtw_detector_view_dist_mg(&s_rtw);
+          s_pr_diag_snap.v2r_ms = (uint16_t)(age_ms > 65535ULL ? 65535U : age_ms);
+          s_pr_diag_snap.rx = (int16_t)s_rtw.resting.x;
+          s_pr_diag_snap.ry = (int16_t)s_rtw.resting.y;
+          s_pr_diag_snap.rz = (int16_t)s_rtw.resting.z;
+          diag_upload_enqueue(DIAG_UP_LOWER_OFF, own_p, 0, 0, x, y, z);
+          APP_LOG(APP_LOG_LEVEL_INFO,
+                  "SOLUNAR_LIGHT lower_off path=%c age_ms=%lu x=%d y=%d z=%d",
+                  diag_path_char(own_p), (unsigned long)age_ms, (int)x, (int)y, (int)z);
+        } else if (s_light_owned) {
+          APP_LOG(APP_LOG_LEVEL_INFO,
+                  "SOLUNAR_LIGHT lower_off_blocked reason=%s path=%c age_ms=%lu",
+                  blk, diag_path_char(s_light_owned_path), (unsigned long)age_ms);
+          s_light_owned = false;
+        }
+      } else {
+        s_light_owned = false;
+      }
+    } else {
+      uint8_t v_code = DIAG_VETO_NONE;
+      if (s_rtw.block_reason == RTW_BLOCK_TIMEOUT) {
+        v_code = DIAG_VETO_RTW_TIMEOUT;
+      } else if (s_rtw.block_reason == RTW_BLOCK_RESTING_HAND) {
+        v_code = DIAG_VETO_RTW_RESTING;
+      } else if (s_rtw.block_reason == RTW_BLOCK_GRAVITY &&
+                 (prev_st == RTW_ROTATING || prev_st == RTW_CONFIRMING_VIEW) &&
+                 s_rtw.state == RTW_WAIT_LOWERED) {
+        v_code = DIAG_VETO_RTW_GRAVITY;
+      } else if (prev_st == RTW_CONFIRMING_VIEW && s_rtw.state == RTW_ROTATING &&
+                 s_rtw_clock_ms >= s_rtw_last_veto_ms + 1000ULL) {
+        if (s_rtw.block_reason == RTW_BLOCK_VIEW) v_code = DIAG_VETO_RTW_VIEW;
+        else if (s_rtw.block_reason == RTW_BLOCK_MOTION) v_code = DIAG_VETO_RTW_MOTION;
+        else if (s_rtw.block_reason == RTW_BLOCK_DIRECTION) v_code = DIAG_VETO_RTW_DIR;
+        else if (s_rtw.block_reason == RTW_BLOCK_ROTATION) v_code = DIAG_VETO_RTW_ROT;
+      } else if (!s_rtw_attempt_vetoed && s_rtw.state == RTW_ROTATING &&
+                 rtw_detector_box_id(&s_rtw) != RTW_BOX_NONE &&
+                 (s_rtw.block_reason == RTW_BLOCK_ROTATION || s_rtw.block_reason == RTW_BLOCK_DIRECTION)) {
+        v_code = (s_rtw.block_reason == RTW_BLOCK_ROTATION) ? DIAG_VETO_RTW_ROT : DIAG_VETO_RTW_DIR;
+        s_rtw_attempt_vetoed = true;
+      }
+      if (v_code != DIAG_VETO_NONE) {
+        uint8_t box_id = rtw_detector_box_id(&s_rtw);
+        uint16_t rot_mg = rtw_detector_rot_mg(&s_rtw);
+        uint16_t dist_mg = rtw_detector_view_dist_mg(&s_rtw);
+        int rot_deg = vec_angle_x10_d((double)s_rtw.resting.x, (double)s_rtw.resting.y, (double)s_rtw.resting.z,
+                                      (double)s_rtw.gravity.x, (double)s_rtw.gravity.y, (double)s_rtw.gravity.z) / 10;
+        s_pr_diag_snap.valid = 1;
+        s_pr_diag_snap.box = box_id;
+        s_pr_diag_snap.rot_mg = rot_mg;
+        s_pr_diag_snap.box_dist = dist_mg;
+        s_pr_diag_snap.v2r_ms = 0;
+        s_pr_diag_snap.rx = (int16_t)s_rtw.resting.x;
+        s_pr_diag_snap.ry = (int16_t)s_rtw.resting.y;
+        s_pr_diag_snap.rz = (int16_t)s_rtw.resting.z;
+        s_rtw_last_veto_ms = s_rtw_clock_ms;
+        diag_record_veto(2, v_code, x, y, z, rot_deg);
+        APP_LOG(APP_LOG_LEVEL_INFO,
+                "SOLUNAR_LIGHT path_r_veto reason=%s sens=%d box=%s rot_mg=%u dist_mg=%u deg=%d x=%d y=%d z=%d",
+                diag_veto_reason_str(v_code), s_raise_sens, rtw_box_name(box_id),
+                (unsigned)rot_mg, (unsigned)dist_mg, rot_deg, (int)x, (int)y, (int)z);
+      }
+    }
+  }
   }
 
   return lit_path;
@@ -4846,6 +5118,9 @@ static void accel_data_handler(AccelData *data, uint32_t num_samples) {
       s_b_away_cnt = 0;
       bezel_reset_state();
       smart_raise_reset();
+      if (s_raise_sens > 0) {
+        rtw_detector_on_vibrate(&s_rtw, s_rtw_clock_ms);
+      }
       continue;
     }
 
@@ -5101,6 +5376,11 @@ static void inbox(DictionaryIterator *it, void *ctx) {
 #endif
     APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_CFG set sleep_pause=%d", s_sleep_pause ? 1 : 0);
   }
+  if ((t = dict_find(it, MESSAGE_KEY_LowerOff))) {
+    s_lower_off = parse_tuple_int(t, 1) != 0;
+    persist_write_int(PERSIST_LOWER_OFF, s_lower_off ? 1 : 0);
+    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_CFG set lower_off=%d", s_lower_off ? 1 : 0);
+  }
   if ((t = dict_find(it, MESSAGE_KEY_DiagUpload))) {
     bool next_on = parse_tuple_int(t, 0) != 0;
     if (next_on && !s_diag_upload) {
@@ -5236,6 +5516,9 @@ static void detail_win_appear(Window *win) {
 static void detail_win_disappear(Window *win) {
   (void)win;
   cancel_detail_exit_timer();
+  if (!s_auto_exiting_detail) {
+    mark_user_interaction(0);
+  }
 }
 
 static void detail_win_unload(Window *win) {
@@ -5276,6 +5559,9 @@ static void init(void) {
   if (persist_exists(PERSIST_SLEEP_PAUSE)) {
     s_sleep_pause = persist_read_int(PERSIST_SLEEP_PAUSE) != 0;
   }
+  if (persist_exists(PERSIST_LOWER_OFF)) {
+    s_lower_off = persist_read_int(PERSIST_LOWER_OFF) != 0;
+  }
   diag_load();
   if (persist_exists(PERSIST_DIAG_UPLOAD)) {
     s_diag_upload = persist_read_int(PERSIST_DIAG_UPLOAD) != 0;
@@ -5290,8 +5576,8 @@ static void init(void) {
   if (persist_exists(PERSIST_LANG)) {
     s_lang = normalize_lang_id(persist_read_int(PERSIST_LANG));
   }
-  APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_CFG init smart_light=%d raise_sens=%d sleep_pause=%d anim_mode=%d anim_dur=%d lang=%s",
-          s_smart_light ? 1 : 0, s_raise_sens, s_sleep_pause ? 1 : 0, s_anim_mode, s_anim_duration_sec, WATCH_I18N[s_lang].code);
+  APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_CFG init smart_light=%d raise_sens=%d sleep_pause=%d lower_off=%d anim_mode=%d anim_dur=%d lang=%s",
+          s_smart_light ? 1 : 0, s_raise_sens, s_sleep_pause ? 1 : 0, s_lower_off ? 1 : 0, s_anim_mode, s_anim_duration_sec, WATCH_I18N[s_lang].code);
 
   s_win = window_create();
   window_set_window_handlers(s_win, (WindowHandlers){

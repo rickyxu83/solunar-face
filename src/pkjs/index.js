@@ -230,6 +230,12 @@ var clayConfig = [
         label: '深睡暂停',
         description: 'Pebble Health 判定深睡时停止抬腕采样，省电且不被翻身误亮；默认开启',
         defaultValue: true
+      },
+      {
+        type: 'toggle',
+        messageKey: 'LowerOff',
+        label: '放下即灭 Lower-off',
+        defaultValue: true
       }
     ]
   },
@@ -373,7 +379,8 @@ function customClayFn() {
       if (snap.lastTrig) {
         var tp = String(snap.lastTrig).split(',');
         if (tp.length >= 4) {
-          trigVal = (tp[0] === '1' ? 'B' : 'A') + ' · (' + tp[1] + ', ' + tp[2] + ', ' + tp[3] + ')';
+          var tPath = (tp[0] === '1') ? 'B' : (tp[0] === '2' ? 'R' : 'A');
+          trigVal = tPath + ' · (' + tp[1] + ', ' + tp[2] + ', ' + tp[3] + ')';
         }
       }
       line(fillT(dg('lastTrig'), { v: trigVal }));
@@ -381,12 +388,19 @@ function customClayFn() {
       if (snap.lastVeto) {
         var vp = String(snap.lastVeto).split(',');
         if (vp.length >= 4) {
-          var vpath = (snap.lastVetoPath === 0) ? 'A' : 'B';
+          var vpath = (snap.lastVetoPath === 0) ? 'A' : (snap.lastVetoPath === 2 ? 'R' : 'B');
           var vr = vp[0] === '1' ? dg('vetoDead')
                  : vp[0] === '2' ? dg('vetoTimeout')
                  : vp[0] === '4' ? dg('vetoTransit')
+                 : vp[0] === '13' ? 'rtw_timeout'
+                 : vp[0] === '14' ? 'rtw_resting_hand'
+                 : vp[0] === '15' ? 'rtw_direction'
+                 : vp[0] === '16' ? 'rtw_rotation'
+                 : vp[0] === '17' ? 'rtw_outside_view'
+                 : vp[0] === '18' ? 'rtw_unsettled'
+                 : vp[0] === '19' ? 'rtw_gravity'
                  : dg('vetoLowRms');
-          var degPart = (vpath === 'B' && snap.lastVetoDeg && snap.lastVetoDeg > 0)
+          var degPart = ((vpath === 'B' || vpath === 'R') && snap.lastVetoDeg && snap.lastVetoDeg > 0)
             ? (' · ' + snap.lastVetoDeg + '°') : '';
           var timePart = (snap.lastVetoTime && snap.lastVetoTime > 0)
             ? (' · ' + fmtDiagTsSec(snap.lastVetoTime)) : '';
@@ -401,7 +415,7 @@ function customClayFn() {
       } else {
         evs.forEach(function(evStr) {
           var parts = evStr.split(',');
-          var path = parts[1] === '1' ? 'B' : 'A';
+          var path = parts[1] === '1' ? 'B' : (parts[1] === '2' ? 'R' : 'A');
           var sens = sensNames[parseInt(parts[2] || '0', 10)] || parts[2] || '';
           line(parts[0] + ' · ' + path + ' · ' + sens);
         });
@@ -549,11 +563,12 @@ function parseDiagEventPayload(raw) {
     var code = p[0];
     var ts = parseInt(p[1], 10) || Math.floor(Date.now() / 1000);
     if (code === 'T' && p.length >= 7) {
+      var trigPath = p[2] === 'B' ? 'B' : (p[2] === 'R' ? 'R' : 'A');
       var trigObj = {
         session: session,
         ts: ts,
         kind: 'trigger',
-        path: p[2] === 'B' ? 'B' : 'A',
+        path: trigPath,
         tier: parseInt(p[3], 10) || 0,
         vec: [parseInt(p[4], 10) || 0, parseInt(p[5], 10) || 0, parseInt(p[6], 10) || 0]
       };
@@ -578,14 +593,21 @@ function parseDiagEventPayload(raw) {
           trigObj.rest_n = parseInt(p[13], 10) || 0;
           trigObj.near = parseInt(p[14], 10) || 0;
         }
+      } else if (trigObj.path === 'R' && p.length >= 14) {
+        trigObj.box = p[7] === 'U' ? 'upright' : (p[7] === 'L' ? 'lying' : 'none');
+        trigObj.rot_mg = parseInt(p[8], 10) || 0;
+        trigObj.box_dist_mg = parseInt(p[9], 10) || 0;
+        trigObj.v2r_ms = parseInt(p[10], 10) || 0;
+        trigObj.resting = [parseInt(p[11], 10) || 0, parseInt(p[12], 10) || 0, parseInt(p[13], 10) || 0];
       }
       out.push(trigObj);
     } else if (code === 'V' && p.length >= 8) {
+      var vetoPath = p[2] === 'B' ? 'B' : (p[2] === 'R' ? 'R' : 'A');
       var vetoObj = {
         session: session,
         ts: ts,
         kind: 'veto',
-        path: p[2] === 'B' ? 'B' : 'A',
+        path: vetoPath,
         reason: p[3] || 'unknown',
         deg: parseInt(p[4], 10) || 0,
         vec: [parseInt(p[5], 10) || 0, parseInt(p[6], 10) || 0, parseInt(p[7], 10) || 0]
@@ -600,8 +622,22 @@ function parseDiagEventPayload(raw) {
           vetoObj.rest_n = parseInt(p[14], 10) || 0;
           vetoObj.near = parseInt(p[15], 10) || 0;
         }
+      } else if (vetoObj.path === 'R' && p.length >= 14) {
+        vetoObj.box = p[8] === 'U' ? 'upright' : (p[8] === 'L' ? 'lying' : 'none');
+        vetoObj.rot_mg = parseInt(p[9], 10) || 0;
+        vetoObj.box_dist_mg = parseInt(p[10], 10) || 0;
+        vetoObj.resting = [parseInt(p[11], 10) || 0, parseInt(p[12], 10) || 0, parseInt(p[13], 10) || 0];
       }
       out.push(vetoObj);
+    } else if (code === 'L' && p.length >= 7) {
+      out.push({
+        session: session,
+        ts: ts,
+        kind: 'lower_off',
+        path: p[2] === 'B' ? 'B' : (p[2] === 'R' ? 'R' : 'A'),
+        age_ms: parseInt(p[3], 10) || 0,
+        vec: [parseInt(p[4], 10) || 0, parseInt(p[5], 10) || 0, parseInt(p[6], 10) || 0]
+      });
     } else if (code === 'F' && p.length >= 6) {
       var refillObj = {
         session: session,

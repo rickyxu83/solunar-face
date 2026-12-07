@@ -125,6 +125,9 @@ var I18N = {
       "label": "深睡暂停",
       "description": "Pebble Health 判定深睡时停止抬腕采样，省电且不被翻身误亮；默认开启"
     },
+    "LowerOff": {
+      "label": "放下即灭 Lower-off"
+    },
     "WeatherSource": {
       "label": "天气来源",
       "description": "「自动」优先读取 Pebble 天气插件，不可用时自动回退 Open-Meteo；气压与 3 小时趋势由 Open-Meteo 补齐",
@@ -330,6 +333,9 @@ var I18N = {
     "SleepPause": {
       "label": "Pause in deep sleep",
       "description": "Stops raise detection while Pebble Health reports deep sleep — saves battery and prevents roll-over false lights; on by default"
+    },
+    "LowerOff": {
+      "label": "放下即灭 Lower-off"
     },
     "WeatherSource": {
       "label": "Weather source",
