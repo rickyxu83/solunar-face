@@ -572,12 +572,16 @@ function parseDiagEventPayload(raw) {
         kind: 'tap_ok'
       });
     } else if (code === 'R' && p.length >= 3) {
-      out.push({
+      var rejObj = {
         session: session,
         ts: ts,
         kind: 'tap_reject',
         reason: p[2] || 'unknown'
-      });
+      };
+      if (p.length >= 4 && p[3] !== '') {
+        rejObj.deg = parseInt(p[3], 10) || 0;
+      }
+      out.push(rejObj);
     }
   }
   return out;

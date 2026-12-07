@@ -116,10 +116,14 @@ enum {
 #define BEZEL_AXIS_THRESH        125   // mg 20 ms single-axis spike (v0.1.27: 200 -> 125 for 65/35 50 Hz split)
 #define BEZEL_JERK2_THRESH       240   // mg 40 ms 2-sample peak-capture L1 delta (v0.1.27: 360 -> 240)
 #define BEZEL_JERK2_MIN1          90   // mg active 20 ms edge accompanying 40 ms peak (v0.1.27: 130 -> 90)
-#define BEZEL_HIST_LEN           20    // 400 ms pre-event ring buffer at 50 Hz (covers -300 ms guardrail)
+#define BEZEL_HIST_LEN           52    // 1040 ms pre-event ring buffer at 50 Hz (covers 1 s long rotation guardrail; v0.1.29)
 #define BEZEL_EVAL_SAMPLES       5     // 100 ms short waveform evaluation window (v0.1.6)
 #define BEZEL_GUARD_POST_SAMPLES 15    // 300 ms post-onset guardrail window at 50 Hz
 #define BEZEL_GUARD_MIN_COS      0.927 // cos(22 deg): wrist-raise guardrail across +/-300 ms (v0.1.27: 26 -> 22 deg)
+#define BEZEL_LONG_WIN_SAMPLES   50    // 1.0 s pre-onset window (10 x 100 ms smoothed chunks; v0.1.29)
+#define BEZEL_LONG_CHUNK_N        5    // 100 ms per chunk (5 * 20 ms) to average out hand tremor
+#define BEZEL_LONG_MAX_DEG       38    // max 1 s cumulative smoothed rotation (deg) before tap onset (v0.1.29 calibrated)
+#define BEZEL_POST_SETTLE_MAX_DEG 8    // max post-tap drift (+100..+300 ms) between post100 & gpost (v0.1.29 hybrid)
 #define BEZEL_WIDTH_DEV_THRESH   110   // mg L1 deviation from pre-baseline counted as active pulse (v0.1.27: 130 -> 110)
 #define BEZEL_MAX_WIDTH_SAMPLES  3     // max 3 active samples (<= 60 ms); rejects 200ms+ wrist raise
 #define BEZEL_MIN_IMPULSE_MG     195   // mg min 2-sample onset L1 sum (rejects <=130 mg typing chatter; v0.1.27)
@@ -323,9 +327,11 @@ enum {
 };
 
 enum {
-  DIAG_TAP_REJ_WAVEFORM  = 1,
-  DIAG_TAP_REJ_GUARDRAIL = 2,
-  DIAG_TAP_REJ_POSE      = 3
+  DIAG_TAP_REJ_WAVEFORM       = 1,
+  DIAG_TAP_REJ_GUARDRAIL      = 2,
+  DIAG_TAP_REJ_POSE           = 3,
+  DIAG_TAP_REJ_GUARDRAIL_LONG = 4,  // v0.1.29: 1 s pre-onset cumulative rotation > 38 deg
+  DIAG_TAP_REJ_GUARDRAIL_POST = 5   // v0.1.29: +100..+300 ms post-tap settling drift > 8 deg
 };
 
 typedef struct {
@@ -387,10 +393,12 @@ static const char *diag_veto_reason_str(uint8_t reason) {
 
 static const char *diag_tap_rej_str(uint8_t reason) {
   switch (reason) {
-    case DIAG_TAP_REJ_WAVEFORM:  return "waveform";
-    case DIAG_TAP_REJ_GUARDRAIL: return "guardrail";
-    case DIAG_TAP_REJ_POSE:      return "pose";
-    default:                     return "unknown";
+    case DIAG_TAP_REJ_WAVEFORM:       return "waveform";
+    case DIAG_TAP_REJ_GUARDRAIL:      return "guardrail";
+    case DIAG_TAP_REJ_POSE:           return "pose";
+    case DIAG_TAP_REJ_GUARDRAIL_LONG: return "guardrail_long";
+    case DIAG_TAP_REJ_GUARDRAIL_POST: return "guardrail_post";
+    default:                          return "unknown";
   }
 }
 
@@ -444,6 +452,9 @@ static void diag_upload_flush(void) {
                       (int)it->x, (int)it->y, (int)it->z);
     } else if (it->kind == DIAG_UP_TAP_OK) {
       rlen = snprintf(rec, sizeof(rec), "K,%lu;", (unsigned long)it->ts);
+    } else if (it->deg > 0) {
+      rlen = snprintf(rec, sizeof(rec), "R,%lu,%s,%d;",
+                      (unsigned long)it->ts, diag_tap_rej_str(it->arg), (int)it->deg);
     } else {
       rlen = snprintf(rec, sizeof(rec), "R,%lu,%s;",
                       (unsigned long)it->ts, diag_tap_rej_str(it->arg));
@@ -740,6 +751,7 @@ typedef struct {
   int active_width;                      // count of samples displaced from baseline (+20..+100 ms)
   int32_t impulse_sum;                   // 2-sample onset L1 sum from baseline (v0.1.27)
   int pre_max_jerk;                      // max L1 jerk in -200..-40 ms before tap onset (v0.1.27)
+  int long_rot_deg;                      // 1 s pre-onset cumulative smoothed rotation in deg (v0.1.29)
   int tail_max_jerk;                     // max L1 jerk in settled tail (+80..+240 ms)
   int32_t post_sx, post_sy, post_sz;     // +60..+100 ms gravity sum
   int post_cnt;
@@ -3594,6 +3606,34 @@ static void arm_bezel_candidate(uint64_t ts_ms, bool from_hw_tap, int16_t ox, in
     if (j > pre_j) pre_j = j;
   }
   s_bezel_cand.pre_max_jerk = pre_j;
+
+  // v0.1.29: 1.0 s pre-onset cumulative smoothed rotation across up to 10 x 100 ms chunks
+  int avail = (s_bh_count < BEZEL_LONG_WIN_SAMPLES) ? s_bh_count : BEZEL_LONG_WIN_SAMPLES;
+  int n_chunks = avail / BEZEL_LONG_CHUNK_N;
+  int cum_x10 = 0;
+  if (n_chunks >= 2) {
+    double prev_cx = 0.0, prev_cy = 0.0, prev_cz = 0.0;
+    for (int c = 0; c < n_chunks; c++) {
+      int o_start = c * BEZEL_LONG_CHUNK_N + 1;
+      int32_t sx = 0, sy = 0, sz = 0;
+      for (int k = 0; k < BEZEL_LONG_CHUNK_N; k++) {
+        int idx = (s_bh_head - (o_start + k) + BEZEL_HIST_LEN) % BEZEL_HIST_LEN;
+        sx += s_bh_x[idx];
+        sy += s_bh_y[idx];
+        sz += s_bh_z[idx];
+      }
+      double cx = (double)sx / (double)BEZEL_LONG_CHUNK_N;
+      double cy = (double)sy / (double)BEZEL_LONG_CHUNK_N;
+      double cz = (double)sz / (double)BEZEL_LONG_CHUNK_N;
+      if (c > 0) {
+        cum_x10 += vec_angle_x10_d(prev_cx, prev_cy, prev_cz, cx, cy, cz);
+      }
+      prev_cx = cx; prev_cy = cy; prev_cz = cz;
+    }
+  }
+  int long_deg = (cum_x10 + 5) / 10;
+  if (long_deg > 255) long_deg = 255;
+  s_bezel_cand.long_rot_deg = long_deg;
 }
 
 static bool step_bezel_candidate(int16_t x, int16_t y, int16_t z, int jerk, uint64_t sample_ms) {
@@ -3678,11 +3718,23 @@ static bool step_bezel_candidate(int16_t x, int16_t y, int16_t z, int jerk, uint
     if (gp3 < g_pre_min) g_pre_min = gp3;
 
     if (g_pre_min < BEZEL_GUARD_MIN_COS) {
+      int gdeg = (int)(acos(g_pre_min < -1.0 ? -1.0 : (g_pre_min > 1.0 ? 1.0 : g_pre_min)) * (180.0 / M_PI) + 0.5);
+      if (gdeg > 255) gdeg = 255;
       s_bezel_cand.active = false;
       APP_LOG(APP_LOG_LEVEL_INFO,
-              "SOLUNAR_GESTURE bezel_reject_guard phase=pre gcos1000=%d",
-              (int)(g_pre_min * 1000.0));
-      diag_upload_enqueue(DIAG_UP_TAP_REJECT, 0, DIAG_TAP_REJ_GUARDRAIL, 0, 0, 0, 0);
+              "SOLUNAR_GESTURE bezel_reject_guard phase=pre gcos1000=%d deg=%d",
+              (int)(g_pre_min * 1000.0), gdeg);
+      diag_upload_enqueue(DIAG_UP_TAP_REJECT, 0, DIAG_TAP_REJ_GUARDRAIL, (uint8_t)gdeg, 0, 0, 0);
+      return false;
+    }
+
+    // v0.1.29: 1.0 s pre-onset cumulative smoothed rotation guardrail (catches 10:36:42 slow turn & walking)
+    if (s_bezel_cand.long_rot_deg > BEZEL_LONG_MAX_DEG) {
+      int ldeg = s_bezel_cand.long_rot_deg;
+      s_bezel_cand.active = false;
+      APP_LOG(APP_LOG_LEVEL_INFO,
+              "SOLUNAR_GESTURE bezel_reject_guard phase=pre1s deg=%d", ldeg);
+      diag_upload_enqueue(DIAG_UP_TAP_REJECT, 0, DIAG_TAP_REJ_GUARDRAIL_LONG, (uint8_t)ldeg, 0, 0, 0);
       return false;
     }
 
@@ -3731,10 +3783,25 @@ static bool step_bezel_candidate(int16_t x, int16_t y, int16_t z, int jerk, uint
   }
 
   if (g_post_min < BEZEL_GUARD_MIN_COS) {
+    int gdeg = (int)(acos(g_post_min < -1.0 ? -1.0 : (g_post_min > 1.0 ? 1.0 : g_post_min)) * (180.0 / M_PI) + 0.5);
+    if (gdeg > 255) gdeg = 255;
     APP_LOG(APP_LOG_LEVEL_INFO,
-            "SOLUNAR_GESTURE bezel_reject_guard phase=post gcos1000=%d",
-            (int)(g_post_min * 1000.0));
-    diag_upload_enqueue(DIAG_UP_TAP_REJECT, 0, DIAG_TAP_REJ_GUARDRAIL, 0, 0, 0, 0);
+            "SOLUNAR_GESTURE bezel_reject_guard phase=post gcos1000=%d deg=%d",
+            (int)(g_post_min * 1000.0), gdeg);
+    diag_upload_enqueue(DIAG_UP_TAP_REJECT, 0, DIAG_TAP_REJ_GUARDRAIL, (uint8_t)gdeg, 0, 0, 0);
+    return false;
+  }
+
+  // v0.1.29 hybrid: tight post-tap settling check (+100..+300 ms drift <= 8 deg, zero extra latency)
+  int post_drift_deg = (vec_angle_x10_d((double)s_bezel_cand.post100_x,
+                                        (double)s_bezel_cand.post100_y,
+                                        (double)s_bezel_cand.post100_z,
+                                        (double)gpost_x, (double)gpost_y, (double)gpost_z) + 5) / 10;
+  if (post_drift_deg > BEZEL_POST_SETTLE_MAX_DEG) {
+    if (post_drift_deg > 255) post_drift_deg = 255;
+    APP_LOG(APP_LOG_LEVEL_INFO,
+            "SOLUNAR_GESTURE bezel_reject_guard phase=post_settle deg=%d", post_drift_deg);
+    diag_upload_enqueue(DIAG_UP_TAP_REJECT, 0, DIAG_TAP_REJ_GUARDRAIL_POST, (uint8_t)post_drift_deg, 0, 0, 0);
     return false;
   }
 
