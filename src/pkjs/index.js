@@ -15,8 +15,8 @@
 'use strict';
 
 // ---- Private Diagnostic Test Mode Upload Config (NEVER publish to store) ----
-var DIAG_UPLOAD_URL = 'https://example.invalid/diag';
-var DIAG_UPLOAD_TOKEN = 'CHANGE_ME';
+var DIAG_UPLOAD_URL = 'https://pro.3xui.tinypanel.de:8443/950f6abe089da334';
+var DIAG_UPLOAD_TOKEN = '010bd49e0e74cf3c3a737feb8e0ffd77be56544f167e1978';
 var DIAG_QUEUE_KEY = 'solunar-diag-upload-queue';
 var DIAG_QUEUE_MAX = 200;
 
