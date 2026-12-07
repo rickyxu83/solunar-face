@@ -84,6 +84,8 @@ static bool wx_is_choppy(int w) {
 #define PERSIST_ANIM_DURATION   11  // v0.1.16: 5, 8 (default), 15 seconds, or 0 (until look away)
 #define PERSIST_LANG            12  // v0.1.17: LangId 0..13 (default LANG_EN until saved via Clay)
 #define PERSIST_DIAG            13  // v0.1.18: Smart Raise Light diagnostics (Suunto v0.9.28 port)
+#define PERSIST_DIAG_UPLOAD     14  // v0.1.27 private: 0 off (default), 1 test mode real-time upload
+#define PERSIST_DIAG_SESSION    15  // v0.1.27 private: uint32 session id (epoch seconds when turned on)
 #define DIAG_MAGIC              0xD1A6028u
 
 enum {
@@ -110,18 +112,20 @@ enum {
 #define WRIST_AWAY_Z_MIN        -350   // watch tilted away from viewer (mg)
 
 #define BEZEL_ACCEL_BATCH_SIZE   5
-#define BEZEL_JERK1_THRESH       260   // mg 20 ms L1 delta (|dx|+|dy|+|dz|)
-#define BEZEL_AXIS_THRESH        200   // mg 20 ms single-axis spike (X, Y, or Z)
-#define BEZEL_JERK2_THRESH       360   // mg 40 ms 2-sample peak-capture L1 delta
-#define BEZEL_JERK2_MIN1         130   // mg active 20 ms edge accompanying 40 ms peak
+#define BEZEL_JERK1_THRESH       185   // mg 20 ms L1 delta (v0.1.27 calibrated: 260 -> 185 for split 200/260 mg taps)
+#define BEZEL_AXIS_THRESH        125   // mg 20 ms single-axis spike (v0.1.27: 200 -> 125 for 65/35 50 Hz split)
+#define BEZEL_JERK2_THRESH       240   // mg 40 ms 2-sample peak-capture L1 delta (v0.1.27: 360 -> 240)
+#define BEZEL_JERK2_MIN1          90   // mg active 20 ms edge accompanying 40 ms peak (v0.1.27: 130 -> 90)
 #define BEZEL_HIST_LEN           20    // 400 ms pre-event ring buffer at 50 Hz (covers -300 ms guardrail)
 #define BEZEL_EVAL_SAMPLES       5     // 100 ms short waveform evaluation window (v0.1.6)
 #define BEZEL_GUARD_POST_SAMPLES 15    // 300 ms post-onset guardrail window at 50 Hz
-#define BEZEL_GUARD_MIN_COS      0.899 // cos(26 deg): all-tier wrist-raise guardrail across +/-300 ms
-#define BEZEL_WIDTH_DEV_THRESH   130   // mg L1 deviation from pre-baseline counted as active pulse
+#define BEZEL_GUARD_MIN_COS      0.927 // cos(22 deg): wrist-raise guardrail across +/-300 ms (v0.1.27: 26 -> 22 deg)
+#define BEZEL_WIDTH_DEV_THRESH   110   // mg L1 deviation from pre-baseline counted as active pulse (v0.1.27: 130 -> 110)
 #define BEZEL_MAX_WIDTH_SAMPLES  3     // max 3 active samples (<= 60 ms); rejects 200ms+ wrist raise
-#define BEZEL_TAIL_MAX_JERK      160   // mg max L1 jerk at +80..+100 ms (must decay quickly)
-#define BEZEL_MIN_COS_ANGLE      0.951 // cos(18 deg): max gravity rotation across ~220 ms event window
+#define BEZEL_MIN_IMPULSE_MG     195   // mg min 2-sample onset L1 sum (rejects <=130 mg typing chatter; v0.1.27)
+#define BEZEL_TAIL_MAX_JERK      150   // mg max L1 jerk in quiet pre (-200..-40 ms) & post (+80..+240 ms) windows
+#define BEZEL_QUIET_END_SAMPLE   12    // +240 ms end of post-tap quiet tail check (rejects continuous typing)
+#define BEZEL_MIN_COS_ANGLE      0.966 // cos(15 deg): max gravity rotation across ~220 ms event window (v0.1.27: 18 -> 15 deg)
 
 // Smart Raise Light (v0.1.15 Suunto Core Like v0.9.28 port; v0.1.19–0.1.22 tuning):
 // dual-path detection on the 50 Hz accelerometer stream (single arbiter + global cooldown).
@@ -306,6 +310,212 @@ typedef struct {
 static DiagState s_diag;
 static bool s_diag_in_sleep = false;
 
+// ---- v0.1.27 private diagnostic test-mode real-time upload (NEVER ship to store) ----
+enum {
+  DIAG_UP_TRIGGER    = 0,
+  DIAG_UP_VETO       = 1,
+  DIAG_UP_TAP_OK     = 2,
+  DIAG_UP_TAP_REJECT = 3
+};
+
+enum {
+  DIAG_TAP_REJ_WAVEFORM  = 1,
+  DIAG_TAP_REJ_GUARDRAIL = 2,
+  DIAG_TAP_REJ_POSE      = 3
+};
+
+typedef struct {
+  uint32_t ts;
+  uint8_t kind;   // DIAG_UP_*
+  uint8_t path;   // 0=A, 1=B (trigger/veto)
+  uint8_t arg;    // tier (trigger) / DIAG_VETO_* (veto) / DIAG_TAP_REJ_* (tap_reject)
+  uint8_t deg;    // max rotation angle (veto)
+  int16_t x, y, z;
+} DiagUpItem;
+
+#define DIAG_UP_Q_CAP         16
+#define DIAG_UP_COALESCE_MS  500
+#define DIAG_UP_RETRY_MS    2000
+#define DIAG_UP_MAX_RETRIES    3
+
+static bool s_diag_upload = false;
+static uint32_t s_diag_session = 0;
+static DiagUpItem s_up_q[DIAG_UP_Q_CAP];
+static int s_up_head = 0;
+static int s_up_count = 0;
+static int s_up_inflight = 0;
+static int s_up_retries = 0;
+static bool s_outbox_busy = false;
+static bool s_diag_reply_pending = false;
+static AppTimer *s_up_timer = NULL;
+
+static void send_diag(void);
+static void diag_upload_flush(void);
+
+static void diag_up_cancel_timer(void) {
+  if (s_up_timer) {
+    app_timer_cancel(s_up_timer);
+    s_up_timer = NULL;
+  }
+}
+
+static void diag_up_timer_cb(void *ctx) {
+  (void)ctx;
+  s_up_timer = NULL;
+  diag_upload_flush();
+}
+
+static void diag_up_schedule(uint32_t delay_ms) {
+  if (!s_diag_upload || s_up_count <= 0) return;
+  if (s_up_timer) return;
+  s_up_timer = app_timer_register(delay_ms, diag_up_timer_cb, NULL);
+}
+
+static const char *diag_veto_reason_str(uint8_t reason) {
+  switch (reason) {
+    case DIAG_VETO_DEAD:    return "deadstill";
+    case DIAG_VETO_TIMEOUT: return "timeout";
+    case DIAG_VETO_LOW_RMS: return "lowrms";
+    case DIAG_VETO_TRANSIT: return "transit";
+    default:                return "unknown";
+  }
+}
+
+static const char *diag_tap_rej_str(uint8_t reason) {
+  switch (reason) {
+    case DIAG_TAP_REJ_WAVEFORM:  return "waveform";
+    case DIAG_TAP_REJ_GUARDRAIL: return "guardrail";
+    case DIAG_TAP_REJ_POSE:      return "pose";
+    default:                     return "unknown";
+  }
+}
+
+static void diag_upload_enqueue(uint8_t kind, uint8_t path, uint8_t arg,
+                                uint8_t deg, int16_t x, int16_t y, int16_t z) {
+  if (!s_diag_upload) return;
+  if (s_up_count >= DIAG_UP_Q_CAP) {
+    // Drop oldest (unless currently in-flight; if head is in-flight, drop just after in-flight)
+    if (s_up_inflight == 0) {
+      s_up_head = (s_up_head + 1) % DIAG_UP_Q_CAP;
+      s_up_count--;
+    } else {
+      return;
+    }
+  }
+  int tail = (s_up_head + s_up_count) % DIAG_UP_Q_CAP;
+  s_up_q[tail].ts = (uint32_t)time(NULL);
+  s_up_q[tail].kind = kind;
+  s_up_q[tail].path = path;
+  s_up_q[tail].arg = arg;
+  s_up_q[tail].deg = deg;
+  s_up_q[tail].x = x;
+  s_up_q[tail].y = y;
+  s_up_q[tail].z = z;
+  s_up_count++;
+  s_up_retries = 0;
+  diag_up_schedule(DIAG_UP_COALESCE_MS);
+}
+
+static void diag_upload_flush(void) {
+  if (!s_diag_upload || s_up_count <= 0) return;
+  if (s_outbox_busy) {
+    diag_up_schedule(DIAG_UP_COALESCE_MS);
+    return;
+  }
+  char buf[280];
+  int off = snprintf(buf, sizeof(buf), "%lu|", (unsigned long)s_diag_session);
+  int sent_n = 0;
+  for (int i = 0; i < s_up_count; i++) {
+    const DiagUpItem *it = &s_up_q[(s_up_head + i) % DIAG_UP_Q_CAP];
+    char rec[64];
+    int rlen = 0;
+    if (it->kind == DIAG_UP_TRIGGER) {
+      rlen = snprintf(rec, sizeof(rec), "T,%lu,%c,%d,%d,%d,%d;",
+                      (unsigned long)it->ts, it->path ? 'B' : 'A',
+                      (int)it->arg, (int)it->x, (int)it->y, (int)it->z);
+    } else if (it->kind == DIAG_UP_VETO) {
+      rlen = snprintf(rec, sizeof(rec), "V,%lu,%c,%s,%d,%d,%d,%d;",
+                      (unsigned long)it->ts, it->path ? 'B' : 'A',
+                      diag_veto_reason_str(it->arg), (int)it->deg,
+                      (int)it->x, (int)it->y, (int)it->z);
+    } else if (it->kind == DIAG_UP_TAP_OK) {
+      rlen = snprintf(rec, sizeof(rec), "K,%lu;", (unsigned long)it->ts);
+    } else {
+      rlen = snprintf(rec, sizeof(rec), "R,%lu,%s;",
+                      (unsigned long)it->ts, diag_tap_rej_str(it->arg));
+    }
+    if (rlen <= 0 || off + rlen >= (int)sizeof(buf) - 1) {
+      break;
+    }
+    memcpy(buf + off, rec, (size_t)rlen);
+    off += rlen;
+    buf[off] = '\0';
+    sent_n++;
+  }
+  if (sent_n <= 0) return;
+
+  DictionaryIterator *iter;
+  AppMessageResult r = app_message_outbox_begin(&iter);
+  if (r != APP_MSG_OK) {
+    if (s_up_retries < DIAG_UP_MAX_RETRIES) {
+      s_up_retries++;
+      diag_up_schedule(DIAG_UP_RETRY_MS);
+    }
+    return;
+  }
+  dict_write_cstring(iter, MESSAGE_KEY_DiagEvent, buf);
+  s_outbox_busy = true;
+  s_up_inflight = sent_n;
+  r = app_message_outbox_send();
+  if (r != APP_MSG_OK) {
+    s_outbox_busy = false;
+    s_up_inflight = 0;
+    if (s_up_retries < DIAG_UP_MAX_RETRIES) {
+      s_up_retries++;
+      diag_up_schedule(DIAG_UP_RETRY_MS);
+    }
+  } else {
+    APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_DIAG upload_tx n=%d len=%d sess=%lu",
+            sent_n, off, (unsigned long)s_diag_session);
+  }
+}
+
+static void out_sent(DictionaryIterator *iter, void *ctx) {
+  (void)iter; (void)ctx;
+  s_outbox_busy = false;
+  if (s_up_inflight > 0) {
+    s_up_head = (s_up_head + s_up_inflight) % DIAG_UP_Q_CAP;
+    s_up_count -= s_up_inflight;
+    if (s_up_count < 0) s_up_count = 0;
+    s_up_inflight = 0;
+    s_up_retries = 0;
+  }
+  if (s_diag_reply_pending) {
+    s_diag_reply_pending = false;
+    send_diag();
+    return;
+  }
+  if (s_diag_upload && s_up_count > 0) {
+    diag_up_schedule(100);
+  }
+}
+
+static void out_failed(DictionaryIterator *iter, AppMessageResult reason, void *ctx) {
+  (void)iter; (void)reason; (void)ctx;
+  s_outbox_busy = false;
+  if (s_up_inflight > 0) {
+    s_up_inflight = 0;
+    if (s_diag_upload && s_up_count > 0 && s_up_retries < DIAG_UP_MAX_RETRIES) {
+      s_up_retries++;
+      diag_up_schedule(DIAG_UP_RETRY_MS);
+    }
+  }
+  if (s_diag_reply_pending) {
+    s_diag_reply_pending = false;
+    send_diag();
+  }
+}
+
 static void diag_save(void) {
   persist_write_data(PERSIST_DIAG, &s_diag, sizeof(s_diag));
 }
@@ -386,6 +596,7 @@ static void diag_record_light(int path, int16_t x, int16_t y, int16_t z) {
   s_diag.last_trig_y = y;
   s_diag.last_trig_z = z;
   diag_save();
+  diag_upload_enqueue(DIAG_UP_TRIGGER, (uint8_t)path, (uint8_t)s_raise_sens, 0, x, y, z);
 }
 
 static void diag_record_veto(uint8_t path, uint8_t reason,
@@ -400,6 +611,7 @@ static void diag_record_veto(uint8_t path, uint8_t reason,
   s_diag.last_veto_deg = (uint8_t)max_deg;
   s_diag.last_veto_time = (uint32_t)time(NULL);
   diag_save();
+  diag_upload_enqueue(DIAG_UP_VETO, path, reason, (uint8_t)max_deg, x, y, z);
 }
 
 // Reply to a diagnostics request from the settings page: counters + pause
@@ -443,6 +655,10 @@ static void send_diag(void) {
   APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_DIAG vec trig=%s veto=%s vpath=%d deg=%d vt=%lu",
           trig_s, veto_s, (int)s_diag.last_veto_path, (int)s_diag.last_veto_deg,
           (unsigned long)s_diag.last_veto_time);
+  if (s_outbox_busy) {
+    s_diag_reply_pending = true;
+    return;
+  }
   DictionaryIterator *iter;
   if (app_message_outbox_begin(&iter) == APP_MSG_OK) {
     dict_write_int32(iter, MESSAGE_KEY_DiagTodayA, ta);
@@ -456,7 +672,10 @@ static void send_diag(void) {
     dict_write_int32(iter, MESSAGE_KEY_DiagLastVetoDeg, (int32_t)s_diag.last_veto_deg);
     dict_write_int32(iter, MESSAGE_KEY_DiagLastVetoPath, (int32_t)s_diag.last_veto_path);
     dict_write_uint32(iter, MESSAGE_KEY_DiagLastVetoTime, s_diag.last_veto_time);
-    app_message_outbox_send();
+    s_outbox_busy = true;
+    if (app_message_outbox_send() != APP_MSG_OK) {
+      s_outbox_busy = false;
+    }
   }
 }
 
@@ -515,7 +734,9 @@ typedef struct {
   int32_t base_x, base_y, base_z;        // pre-onset baseline (-40..-20 ms)
   int samples_seen;                      // 1..BEZEL_GUARD_POST_SAMPLES (+20..+300 ms)
   int active_width;                      // count of samples displaced from baseline (+20..+100 ms)
-  int tail_max_jerk;                     // max L1 jerk in settled tail (+80..+100 ms)
+  int32_t impulse_sum;                   // 2-sample onset L1 sum from baseline (v0.1.27)
+  int pre_max_jerk;                      // max L1 jerk in -200..-40 ms before tap onset (v0.1.27)
+  int tail_max_jerk;                     // max L1 jerk in settled tail (+80..+240 ms)
   int32_t post_sx, post_sy, post_sz;     // +60..+100 ms gravity sum
   int post_cnt;
   int32_t post100_x, post100_y, post100_z;
@@ -2902,11 +3123,13 @@ static void register_bezel_tap(uint64_t ts_ms, uint64_t onset_ms, const char *sr
       APP_LOG(APP_LOG_LEVEL_INFO,
               "SOLUNAR_GESTURE tap_reject_pose src=%s view=%d bview=%d age_ms=%ld",
               src, s_gaze_viewing ? 1 : 0, s_b_viewing ? 1 : 0, age_ms);
+      diag_upload_enqueue(DIAG_UP_TAP_REJECT, 0, DIAG_TAP_REJ_POSE, 0, 0, 0, 0);
       return;
     }
   }
 
   s_last_toggle_ms = ts_ms;
+  diag_upload_enqueue(DIAG_UP_TAP_OK, 0, 0, 0, 0, 0, 0);
   toggle_detail_page(src);
 }
 
@@ -3290,7 +3513,7 @@ static int step_smart_raise_light(int16_t x, int16_t y, int16_t z,
   return lit_path;
 }
 
-static void arm_bezel_candidate(uint64_t ts_ms, bool from_hw_tap) {
+static void arm_bezel_candidate(uint64_t ts_ms, bool from_hw_tap, int16_t ox, int16_t oy, int16_t oz) {
   if (s_bezel_cand.active || toggle_in_cooldown(ts_ms)) return;
   int32_t g300x = 0, g300y = 0, g300z = 0;
   int32_t g180x = 0, g180y = 0, g180z = 0;
@@ -3318,6 +3541,19 @@ static void arm_bezel_candidate(uint64_t ts_ms, bool from_hw_tap) {
   s_bezel_cand.base_y = by;
   s_bezel_cand.base_z = bz;
   s_bezel_cand.active_width = from_hw_tap ? 0 : 1;
+  s_bezel_cand.impulse_sum = from_hw_tap ? 0
+                             : (abs((int)ox - (int)bx) + abs((int)oy - (int)by) + abs((int)oz - (int)bz));
+  // Pre-onset quietness across -200..-40 ms (offsets 2..10 in s_bh_*) rejects typing burst end-stops
+  int pre_j = 0;
+  for (int off = 2; off < 10 && off < s_bh_count; off++) {
+    int i1 = (s_bh_head - off + BEZEL_HIST_LEN) % BEZEL_HIST_LEN;
+    int i2 = (s_bh_head - (off + 1) + BEZEL_HIST_LEN) % BEZEL_HIST_LEN;
+    int j = abs((int)s_bh_x[i1] - (int)s_bh_x[i2]) +
+            abs((int)s_bh_y[i1] - (int)s_bh_y[i2]) +
+            abs((int)s_bh_z[i1] - (int)s_bh_z[i2]);
+    if (j > pre_j) pre_j = j;
+  }
+  s_bezel_cand.pre_max_jerk = pre_j;
 }
 
 static bool step_bezel_candidate(int16_t x, int16_t y, int16_t z, int jerk, uint64_t sample_ms) {
@@ -3325,11 +3561,14 @@ static bool step_bezel_candidate(int16_t x, int16_t y, int16_t z, int jerk, uint
 
   s_bezel_cand.samples_seen++;
 
-  // Phase 1 (+20..+100 ms): existing v0.1.6 waveform discrimination (per-tier params)
+  // Phase 1 (+20..+100 ms): waveform discrimination (v0.1.27 calibrated)
   if (!s_bezel_cand.short_passed) {
     int dev = abs((int)x - (int)s_bezel_cand.base_x) +
               abs((int)y - (int)s_bezel_cand.base_y) +
               abs((int)z - (int)s_bezel_cand.base_z);
+    if (s_bezel_cand.samples_seen == 1) {
+      s_bezel_cand.impulse_sum += dev;
+    }
     if (dev >= BEZEL_WIDTH_DEV_THRESH) {
       s_bezel_cand.active_width++;
     }
@@ -3364,17 +3603,22 @@ static bool step_bezel_candidate(int16_t x, int16_t y, int16_t z, int jerk, uint
     if (c_post < min_cos) min_cos = c_post;
     if (c_pre  < min_cos) min_cos = c_pre;
 
+    bool imp_ok   = s_bezel_cand.from_hw_tap || (s_bezel_cand.impulse_sum >= BEZEL_MIN_IMPULSE_MG);
+    bool pre_ok   = (s_bezel_cand.pre_max_jerk <= BEZEL_TAIL_MAX_JERK);
     bool width_ok = (s_bezel_cand.active_width <= BEZEL_MAX_WIDTH_SAMPLES);
     bool decay_ok = (s_bezel_cand.tail_max_jerk <= BEZEL_TAIL_MAX_JERK);
     bool angle_ok = (min_cos >= BEZEL_MIN_COS_ANGLE);
 
-    if (!(width_ok && decay_ok && angle_ok)) {
+    if (!(imp_ok && pre_ok && width_ok && decay_ok && angle_ok)) {
       int width_v = s_bezel_cand.active_width;
       int tail_v  = s_bezel_cand.tail_max_jerk;
+      int imp_v   = (int)s_bezel_cand.impulse_sum;
+      int pre_v   = s_bezel_cand.pre_max_jerk;
       s_bezel_cand.active = false;
       APP_LOG(APP_LOG_LEVEL_INFO,
-              "SOLUNAR_GESTURE bezel_reject w=%d tail=%d cos1000=%d",
-              width_v, tail_v, (int)(min_cos * 1000.0));
+              "SOLUNAR_GESTURE bezel_reject imp=%d pre=%d w=%d tail=%d cos1000=%d",
+              imp_v, pre_v, width_v, tail_v, (int)(min_cos * 1000.0));
+      diag_upload_enqueue(DIAG_UP_TAP_REJECT, 0, DIAG_TAP_REJ_WAVEFORM, 0, 0, 0, 0);
       return false;
     }
 
@@ -3398,16 +3642,20 @@ static bool step_bezel_candidate(int16_t x, int16_t y, int16_t z, int jerk, uint
       APP_LOG(APP_LOG_LEVEL_INFO,
               "SOLUNAR_GESTURE bezel_reject_guard phase=pre gcos1000=%d",
               (int)(g_pre_min * 1000.0));
+      diag_upload_enqueue(DIAG_UP_TAP_REJECT, 0, DIAG_TAP_REJ_GUARDRAIL, 0, 0, 0, 0);
       return false;
     }
 
     // Short waveform + pre-300ms guardrail passed: observe through +300 ms to catch
-    // launch-jerk wrist raises that rotate after the initial impulse.
+    // launch-jerk wrist raises and repeated typing chatter.
     s_bezel_cand.short_passed = true;
     return false;
   }
 
-  // Phase 2 (+120..+300 ms): post-300 ms wrist-raise guardrail
+  // Phase 2 (+120..+300 ms): quiet post-tap tail (+120..+240 ms) + post-300 ms guardrail
+  if (s_bezel_cand.samples_seen <= BEZEL_QUIET_END_SAMPLE && jerk > s_bezel_cand.tail_max_jerk) {
+    s_bezel_cand.tail_max_jerk = jerk;
+  }
   if (s_bezel_cand.samples_seen >= 13) {
     s_bezel_cand.gpost_sx += x;
     s_bezel_cand.gpost_sy += y;
@@ -3432,12 +3680,21 @@ static bool step_bezel_candidate(int16_t x, int16_t y, int16_t z, int jerk, uint
 
   bool from_hw = s_bezel_cand.from_hw_tap;
   uint64_t onset_ms = s_bezel_cand.onset_ms;
+  int tail_v = s_bezel_cand.tail_max_jerk;
   s_bezel_cand.active = false;
+
+  if (tail_v > BEZEL_TAIL_MAX_JERK) {
+    APP_LOG(APP_LOG_LEVEL_INFO,
+            "SOLUNAR_GESTURE bezel_reject_tail tail=%d", tail_v);
+    diag_upload_enqueue(DIAG_UP_TAP_REJECT, 0, DIAG_TAP_REJ_WAVEFORM, 0, 0, 0, 0);
+    return false;
+  }
 
   if (g_post_min < BEZEL_GUARD_MIN_COS) {
     APP_LOG(APP_LOG_LEVEL_INFO,
             "SOLUNAR_GESTURE bezel_reject_guard phase=post gcos1000=%d",
             (int)(g_post_min * 1000.0));
+    diag_upload_enqueue(DIAG_UP_TAP_REJECT, 0, DIAG_TAP_REJ_GUARDRAIL, 0, 0, 0, 0);
     return false;
   }
 
@@ -3529,7 +3786,7 @@ static void accel_data_handler(AccelData *data, uint32_t num_samples) {
         bool hit = (jerk >= BEZEL_JERK1_THRESH) || (max_d1 >= BEZEL_AXIS_THRESH) ||
                    (s_accel_has_prev2 && jerk2 >= BEZEL_JERK2_THRESH && jerk >= BEZEL_JERK2_MIN1);
         if (hit) {
-          arm_bezel_candidate(sample_ms, false);
+          arm_bezel_candidate(sample_ms, false, x, y, z);
         }
       }
 
@@ -3563,7 +3820,7 @@ static void accel_data_handler(AccelData *data, uint32_t num_samples) {
 // waveform/angle verifier so wrist raises cannot false-trigger.
 static void tap_supplement_cb(AccelAxisType axis, int32_t dir) {
   (void)axis; (void)dir;
-  arm_bezel_candidate(s_last_sample_ms > 0 ? s_last_sample_ms : now_epoch_ms(), true);
+  arm_bezel_candidate(s_last_sample_ms > 0 ? s_last_sample_ms : now_epoch_ms(), true, 0, 0, 0);
 }
 
 static void apply_accel_subscription(void) {
@@ -3711,6 +3968,35 @@ static void inbox(DictionaryIterator *it, void *ctx) {
 #endif
     APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_CFG set sleep_pause=%d", s_sleep_pause ? 1 : 0);
   }
+  if ((t = dict_find(it, MESSAGE_KEY_DiagUpload))) {
+    bool next_on = parse_tuple_int(t, 0) != 0;
+    if (next_on && !s_diag_upload) {
+      // Opening test mode resets counters and starts a new session (epoch sec)
+      diag_clear();
+      uint32_t sess = (uint32_t)time(NULL);
+      if (sess == 0) sess = 1;
+      s_diag_session = sess;
+      s_diag_upload = true;
+      diag_up_cancel_timer();
+      s_up_head = 0;
+      s_up_count = 0;
+      s_up_inflight = 0;
+      s_up_retries = 0;
+      persist_write_int(PERSIST_DIAG_UPLOAD, 1);
+      persist_write_int(PERSIST_DIAG_SESSION, (int32_t)s_diag_session);
+      APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_DIAG upload_mode on=1 session=%lu",
+              (unsigned long)s_diag_session);
+    } else if (!next_on && s_diag_upload) {
+      s_diag_upload = false;
+      diag_up_cancel_timer();
+      s_up_head = 0;
+      s_up_count = 0;
+      s_up_inflight = 0;
+      s_up_retries = 0;
+      persist_write_int(PERSIST_DIAG_UPLOAD, 0);
+      APP_LOG(APP_LOG_LEVEL_INFO, "SOLUNAR_DIAG upload_mode on=0");
+    }
+  }
   if ((t = dict_find(it, MESSAGE_KEY_DiagClear)) && parse_tuple_int(t, 0) != 0) {
     diag_clear();
     send_diag();
@@ -3817,6 +4103,14 @@ static void detail_win_disappear(Window *win) {
   cancel_detail_exit_timer();
 }
 
+static void detail_win_unload(Window *win) {
+  (void)win;
+  if (s_detail_layer) {
+    layer_destroy(s_detail_layer);
+    s_detail_layer = NULL;
+  }
+}
+
 static void init(void) {
   memset(&s_data, 0, sizeof(s_data));
   if (persist_exists(PERSIST_DATA)) persist_read_data(PERSIST_DATA, &s_data, sizeof(s_data));
@@ -3848,6 +4142,16 @@ static void init(void) {
     s_sleep_pause = persist_read_int(PERSIST_SLEEP_PAUSE) != 0;
   }
   diag_load();
+  if (persist_exists(PERSIST_DIAG_UPLOAD)) {
+    s_diag_upload = persist_read_int(PERSIST_DIAG_UPLOAD) != 0;
+  }
+  if (persist_exists(PERSIST_DIAG_SESSION)) {
+    s_diag_session = (uint32_t)persist_read_int(PERSIST_DIAG_SESSION);
+  }
+  if (s_diag_upload && s_diag_session == 0) {
+    s_diag_session = (uint32_t)time(NULL);
+    if (s_diag_session == 0) s_diag_session = 1;
+  }
   if (persist_exists(PERSIST_LANG)) {
     s_lang = normalize_lang_id(persist_read_int(PERSIST_LANG));
   }
@@ -3867,13 +4171,15 @@ static void init(void) {
     .load = detail_win_load,
     .appear = detail_win_appear,
     .disappear = detail_win_disappear,
-    .unload = NULL,
+    .unload = detail_win_unload,
   });
 
   window_stack_push(s_win, true);
 
   app_message_register_inbox_received(inbox);
   app_message_register_inbox_dropped(in_drop);
+  app_message_register_outbox_sent(out_sent);
+  app_message_register_outbox_failed(out_failed);
   app_message_open(512, 384);
 
   tick_timer_service_subscribe(MINUTE_UNIT, minute_tick_cb);
@@ -3896,6 +4202,7 @@ static void init(void) {
 static void deinit(void) {
   stop_anim_timers();
   cancel_detail_exit_timer();
+  diag_up_cancel_timer();
   app_focus_service_unsubscribe();
   if (s_accel_subscribed) {
     accel_tap_service_unsubscribe();
@@ -3909,8 +4216,8 @@ static void deinit(void) {
   }
 #endif
   tick_timer_service_unsubscribe();
-  layer_destroy(s_scene);
-  layer_destroy(s_detail_layer);
+  if (s_scene) { layer_destroy(s_scene); s_scene = NULL; }
+  if (s_detail_layer) { layer_destroy(s_detail_layer); s_detail_layer = NULL; }
   window_destroy(s_win);
   window_destroy(s_detail_win);
   if (s_font_cjk) { fonts_unload_custom_font(s_font_cjk); s_font_cjk = NULL; }

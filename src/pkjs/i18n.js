@@ -142,6 +142,10 @@ var I18N = {
         "每 60 分钟"
       ]
     },
+    "DiagUpload": {
+      "label": "测试模式",
+      "description": "打开即清零并开启新会话，实时上传诊断事件（私人测试）"
+    },
     "DiagClear": {
       "label": "清除统计",
       "description": "打开并保存后清零；开关会自动复位"
@@ -240,6 +244,10 @@ var I18N = {
         "每 30 分鐘（預設）",
         "每 60 分鐘"
       ]
+    },
+    "DiagUpload": {
+      "label": "測試模式",
+      "description": "打開即清零並開啟新會話，即時上傳診斷事件（私人測試）"
     },
     "DiagClear": {
       "label": "清除統計",
@@ -340,6 +348,10 @@ var I18N = {
         "Every 60 min"
       ]
     },
+    "DiagUpload": {
+      "label": "Test Mode",
+      "description": "Resets counters, starts a new session, and uploads diag events live"
+    },
     "DiagClear": {
       "label": "Clear statistics",
       "description": "Turn on and save to reset; the toggle resets itself"
@@ -438,6 +450,10 @@ var I18N = {
         "30 分ごと（初期値）",
         "60 分ごと"
       ]
+    },
+    "DiagUpload": {
+      "label": "テストモード",
+      "description": "オンで統計リセット＆新セッション開始、診断イベントを送信"
     },
     "DiagClear": {
       "label": "統計をクリア",
@@ -538,6 +554,10 @@ var I18N = {
         "60분마다"
       ]
     },
+    "DiagUpload": {
+      "label": "테스트 모드",
+      "description": "켜면 통계 초기화 및 새 세션 시작, 진단 이벤트 실시간 전송"
+    },
     "DiagClear": {
       "label": "통계 지우기",
       "description": "켜고 저장하면 초기화됩니다. 토글은 자동으로 꺼집니다"
@@ -636,6 +656,10 @@ var I18N = {
         "Alle 30 Min. (Standard)",
         "Alle 60 Min."
       ]
+    },
+    "DiagUpload": {
+      "label": "Testmodus",
+      "description": "Setzt Zähler zurück, startet neue Sitzung und lädt Ereignisse hoch"
     },
     "DiagClear": {
       "label": "Statistik löschen",
@@ -736,6 +760,10 @@ var I18N = {
         "Toutes les 60 min"
       ]
     },
+    "DiagUpload": {
+      "label": "Mode test",
+      "description": "Réinitialise, ouvre une session et envoie les événements en direct"
+    },
     "DiagClear": {
       "label": "Effacer les statistiques",
       "description": "Activez puis enregistrez pour remettre à zéro ; l'interrupteur se réinitialise"
@@ -834,6 +862,10 @@ var I18N = {
         "Cada 30 min (Por defecto)",
         "Cada 60 min"
       ]
+    },
+    "DiagUpload": {
+      "label": "Modo prueba",
+      "description": "Reinicia, abre nueva sesión y sube eventos de diagnóstico en vivo"
     },
     "DiagClear": {
       "label": "Borrar estadísticas",
@@ -934,6 +966,10 @@ var I18N = {
         "Ogni 60 min"
       ]
     },
+    "DiagUpload": {
+      "label": "Modalità test",
+      "description": "Azzera, apre una nuova sessione e invia eventi diagnostici in tempo reale"
+    },
     "DiagClear": {
       "label": "Cancella statistiche",
       "description": "Attiva e salva per azzerare; l'interruttore si reimposta da solo"
@@ -1032,6 +1068,10 @@ var I18N = {
         "A cada 30 min (Padrão)",
         "A cada 60 min"
       ]
+    },
+    "DiagUpload": {
+      "label": "Modo teste",
+      "description": "Zera, inicia nova sessão e envia eventos de diagnóstico ao vivo"
     },
     "DiagClear": {
       "label": "Limpar estatísticas",
@@ -1132,6 +1172,10 @@ var I18N = {
         "Elke 60 min"
       ]
     },
+    "DiagUpload": {
+      "label": "Testmodus",
+      "description": "Reset tellers, start nieuwe sessie en uploadt diagnose-events live"
+    },
     "DiagClear": {
       "label": "Statistieken wissen",
       "description": "Zet aan en sla op om te wissen; de schakelaar reset zichzelf"
@@ -1230,6 +1274,10 @@ var I18N = {
         "Каждые 30 мин (По умолчанию)",
         "Каждые 60 мин"
       ]
+    },
+    "DiagUpload": {
+      "label": "Режим теста",
+      "description": "Сброс счётчиков, новая сессия и отправка событий в реальном времени"
     },
     "DiagClear": {
       "label": "Очистить статистику",
@@ -1330,6 +1378,10 @@ var I18N = {
         "60 min välein"
       ]
     },
+    "DiagUpload": {
+      "label": "Testitila",
+      "description": "Nollaa laskurit, aloittaa istunnon ja lähettää lokit reaaliajassa"
+    },
     "DiagClear": {
       "label": "Tyhjennä tilastot",
       "description": "Laita päälle ja tallenna nollataksesi; kytkin palautuu itsestään"
@@ -1428,6 +1480,10 @@ var I18N = {
         "Co 30 min (Domyślnie)",
         "Co 60 min"
       ]
+    },
+    "DiagUpload": {
+      "label": "Tryb testowy",
+      "description": "Zeruje liczniki, zaczyna sesję i wysyła zdarzenia na żywo"
     },
     "DiagClear": {
       "label": "Wyczyść statystyki",

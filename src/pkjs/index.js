@@ -14,6 +14,12 @@
 
 'use strict';
 
+// ---- Private Diagnostic Test Mode Upload Config (NEVER publish to store) ----
+var DIAG_UPLOAD_URL = 'https://example.invalid/diag';
+var DIAG_UPLOAD_TOKEN = 'CHANGE_ME';
+var DIAG_QUEUE_KEY = 'solunar-diag-upload-queue';
+var DIAG_QUEUE_MAX = 200;
+
 var Clay = require('@rebble/clay');
 var sol = require('./solunar');
 var i18nData = require('./i18n');
@@ -239,6 +245,13 @@ var clayConfig = [
         type: 'text',
         id: 'DiagBody',
         defaultValue: '…'
+      },
+      {
+        type: 'toggle',
+        messageKey: 'DiagUpload',
+        defaultValue: false,
+        label: '测试模式',
+        description: '打开即清零并开启新会话，实时上传诊断事件（仅私人测试）'
       },
       {
         type: 'toggle',
@@ -493,6 +506,135 @@ var clay = new Clay(clayConfig, customClayFn, {
 });
 
 var diagSnapshot = null;
+var diagUploadInFlight = false;
+
+function loadDiagUploadQueue() {
+  try {
+    var raw = localStorage.getItem(DIAG_QUEUE_KEY);
+    if (!raw) return [];
+    var parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (e) {
+    return [];
+  }
+}
+
+function saveDiagUploadQueue(q) {
+  try {
+    if (!q || q.length === 0) {
+      localStorage.removeItem(DIAG_QUEUE_KEY);
+    } else {
+      var trimmed = (q.length > DIAG_QUEUE_MAX) ? q.slice(q.length - DIAG_QUEUE_MAX) : q;
+      localStorage.setItem(DIAG_QUEUE_KEY, JSON.stringify(trimmed));
+    }
+  } catch (e) {
+    // silent failure
+  }
+}
+
+function parseDiagEventPayload(raw) {
+  var out = [];
+  if (typeof raw !== 'string' || raw.length === 0) return out;
+  var bar = raw.indexOf('|');
+  if (bar < 1) return out;
+  var session = parseInt(raw.slice(0, bar), 10) || 0;
+  var body = raw.slice(bar + 1);
+  var items = body.split(';');
+  for (var i = 0; i < items.length; i++) {
+    var s = items[i];
+    if (!s) continue;
+    var p = s.split(',');
+    var code = p[0];
+    var ts = parseInt(p[1], 10) || Math.floor(Date.now() / 1000);
+    if (code === 'T' && p.length >= 7) {
+      out.push({
+        session: session,
+        ts: ts,
+        kind: 'trigger',
+        path: p[2] === 'B' ? 'B' : 'A',
+        tier: parseInt(p[3], 10) || 0,
+        vec: [parseInt(p[4], 10) || 0, parseInt(p[5], 10) || 0, parseInt(p[6], 10) || 0]
+      });
+    } else if (code === 'V' && p.length >= 8) {
+      out.push({
+        session: session,
+        ts: ts,
+        kind: 'veto',
+        path: p[2] === 'B' ? 'B' : 'A',
+        reason: p[3] || 'unknown',
+        deg: parseInt(p[4], 10) || 0,
+        vec: [parseInt(p[5], 10) || 0, parseInt(p[6], 10) || 0, parseInt(p[7], 10) || 0]
+      });
+    } else if (code === 'K') {
+      out.push({
+        session: session,
+        ts: ts,
+        kind: 'tap_ok'
+      });
+    } else if (code === 'R' && p.length >= 3) {
+      out.push({
+        session: session,
+        ts: ts,
+        kind: 'tap_reject',
+        reason: p[2] || 'unknown'
+      });
+    }
+  }
+  return out;
+}
+
+function flushDiagUploadQueue() {
+  if (diagUploadInFlight) return;
+  if (!DIAG_UPLOAD_URL) return;
+  var q = loadDiagUploadQueue();
+  if (q.length === 0) return;
+
+  var batch = q.slice(0, 50);
+  var batchLen = batch.length;
+  diagUploadInFlight = true;
+  try {
+    var xhr = new XMLHttpRequest();
+    xhr.open('POST', DIAG_UPLOAD_URL, true);
+    xhr.timeout = 8000;
+    try {
+      xhr.setRequestHeader('Content-Type', 'application/json');
+      if (DIAG_UPLOAD_TOKEN) {
+        xhr.setRequestHeader('X-Diag-Token', DIAG_UPLOAD_TOKEN);
+      }
+    } catch (hdrErr) {}
+    xhr.onreadystatechange = function() {
+      if (xhr.readyState !== 4) return;
+      diagUploadInFlight = false;
+      if (xhr.status >= 200 && xhr.status < 300) {
+        var cur = loadDiagUploadQueue();
+        var rem = cur.slice(batchLen);
+        saveDiagUploadQueue(rem);
+        if (rem.length > 0) {
+          setTimeout(flushDiagUploadQueue, 100);
+        }
+      }
+    };
+    xhr.onerror = function() { diagUploadInFlight = false; };
+    xhr.ontimeout = function() { diagUploadInFlight = false; };
+    xhr.send(JSON.stringify(batch));
+  } catch (e) {
+    diagUploadInFlight = false;
+  }
+}
+
+function enqueueDiagEventString(raw) {
+  var recs = parseDiagEventPayload(raw);
+  if (recs.length === 0) return;
+  var q = loadDiagUploadQueue();
+  for (var i = 0; i < recs.length; i++) {
+    q.push(recs[i]);
+  }
+  if (q.length > DIAG_QUEUE_MAX) {
+    q = q.slice(q.length - DIAG_QUEUE_MAX);
+  }
+  saveDiagUploadQueue(q);
+  flushDiagUploadQueue();
+}
 try { diagSnapshot = JSON.parse(localStorage.getItem('diag-snapshot') || 'null'); } catch (e0) {}
 var diagReplyCallback = null;
 
@@ -865,6 +1007,9 @@ Pebble.addEventListener('webviewclosed', function(e) {
 Pebble.addEventListener('appmessage', function(e) {
   var p = e && e.payload;
   if (!p) return;
+  if (typeof p.DiagEvent === 'string' && p.DiagEvent.length > 0) {
+    enqueueDiagEventString(p.DiagEvent);
+  }
   if (typeof p.DiagTodayA !== 'undefined') {
     diagSnapshot = {
       todayA: p.DiagTodayA,
@@ -895,4 +1040,7 @@ Pebble.addEventListener('ready', function() {
   subscribeWeatherPlugin();
   refresh();
   scheduleRefresh(saved.refreshMin);
+  if (loadDiagUploadQueue().length > 0) {
+    flushDiagUploadQueue();
+  }
 });
